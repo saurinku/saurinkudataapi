@@ -123,10 +123,16 @@ async function bootstrap() {
       cookieHeader.includes(`${ACCESS_TOKEN_COOKIE}=`) ||
       cookieHeader.includes(`${REFRESH_TOKEN_COOKIE}=`);
     if (!usesAuthCookie) return next();
-    const origin = typeof req.headers?.origin === 'string' ? req.headers.origin.replace(/\/$/, '') : '';
-    if (!origin) return next();
+    let origin = typeof req.headers?.origin === 'string' ? req.headers.origin.replace(/\/$/, '') : '';
+    if (!origin && typeof req.headers?.referer === 'string') {
+      try {
+        origin = new URL(req.headers.referer).origin;
+      } catch {
+        origin = '';
+      }
+    }
     const requestOrigin = `${req.protocol}://${req.get?.('host') ?? req.headers?.host ?? ''}`;
-    if (origin !== allowedOrigin && origin !== requestOrigin) {
+    if (!origin || (origin !== allowedOrigin && origin !== requestOrigin)) {
       res.status(403).json({ success: false, message: 'Request origin is not allowed' });
       return;
     }
@@ -164,6 +170,7 @@ async function bootstrap() {
     });
   }
 
+  app.enableShutdownHooks();
   await app.listen(port);
   console.log(`🚀 ${appName} running on: http://localhost:${port}`);
   if (environment !== 'production') {

@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { ConflictException, Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, LessThan } from 'typeorm';
 import { IdempotencyRecord } from '../entities/idempotency-record.entity';
@@ -20,7 +20,17 @@ export class IdempotencyService {
     const requestHash = this.hashPayload(requestPayload);
     await this.cleanupExpired();
     const existing = await this.idempotencyRepo.findOne({ where: { userId, idempotencyKey } });
-    if (existing) return existing;
+    if (existing) {
+      if (existing.endpoint !== endpoint || existing.requestHash !== requestHash) {
+        throw new ConflictException(
+          'This idempotency key was already used for a different request.',
+        );
+      }
+      if (existing.status === 'PENDING') {
+        throw new ConflictException('This request is already being processed. Please wait.');
+      }
+      return existing;
+    }
     const record = this.idempotencyRepo.create({
       userId,
       idempotencyKey,
@@ -29,7 +39,14 @@ export class IdempotencyService {
       status: 'PENDING',
       expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
     });
-    return this.idempotencyRepo.save(record);
+    try {
+      return await this.idempotencyRepo.save(record);
+    } catch (error) {
+      if (isUniqueViolation(error)) {
+        throw new ConflictException('This request is already being processed. Please wait.');
+      }
+      throw error;
+    }
   }
 
   async complete(
@@ -54,4 +71,10 @@ export class IdempotencyService {
   private hashPayload(payload: unknown): string {
     return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
   }
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const asCode = error as { code?: string; driverError?: { code?: string } };
+  return asCode.code === '23505' || asCode.driverError?.code === '23505';
 }

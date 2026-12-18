@@ -1,4 +1,4 @@
-import { Injectable, BadRequestException } from '@nestjs/common';
+import { Injectable, BadRequestException, ConflictException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { InsuranceOption } from '../entities/insurance-option.entity';
@@ -50,9 +50,12 @@ export class InsuranceService {
       '/insurance/purchase',
       dto,
     );
-    if (existing?.status === 'COMPLETED' && existing.transactionId) {
-      const tx = await this.transactionsService.findById(existing.transactionId);
-      if (tx) return { transaction: tx, status: 'existing' };
+    if (existing) {
+      if (existing.transactionId) {
+        const tx = await this.transactionsService.findById(existing.transactionId);
+        if (tx) return { transaction: tx, status: 'existing' };
+      }
+      throw new ConflictException('This request is already being processed. Please wait.');
     }
 
     // Verify transaction PIN before any money movement
@@ -117,6 +120,10 @@ export class InsuranceService {
       await this.transactionsService.updateStatus(tx.id, TransactionStatus.FAILED, {
         failureReason: message,
       });
+      await this.idempotencyService.complete(userId, idempotencyKey, tx.id, {
+        status: 'FAILED',
+        reference: tx.internalReference,
+      } as Record<string, unknown>);
       throw new BadRequestException(message);
     }
 
@@ -182,9 +189,17 @@ export class InsuranceService {
           return { transaction: settled, status: 'success' };
         }
         if (settled?.status === TransactionStatus.FAILED) {
+          await this.idempotencyService.complete(userId, idempotencyKey, tx.id, {
+            status: 'FAILED',
+            reference: tx.internalReference,
+          } as Record<string, unknown>);
           return { transaction: settled, status: 'failed' };
         }
         const updated = settled ?? (await this.transactionsService.findById(tx.id)) ?? tx;
+        await this.idempotencyService.complete(userId, idempotencyKey, tx.id, {
+          status: 'UNKNOWN',
+          reference: tx.internalReference,
+        } as Record<string, unknown>);
         return { transaction: updated, status: 'unknown' };
       } else {
         const claimed = await this.transactionsService.failIfUnresolved(
@@ -200,6 +215,10 @@ export class InsuranceService {
             reason: `Refund for failed insurance purchase: ${tx.internalReference}`,
           });
         }
+        await this.idempotencyService.complete(userId, idempotencyKey, tx.id, {
+          status: 'FAILED',
+          reference: tx.internalReference,
+        } as Record<string, unknown>);
         const updated = await this.transactionsService.findById(tx.id);
         return { transaction: updated ?? tx, status: 'failed' };
       }
@@ -208,6 +227,10 @@ export class InsuranceService {
       await this.transactionsService.updateStatus(tx.id, TransactionStatus.UNKNOWN, {
         failureReason: errorMessage,
       });
+      await this.idempotencyService.complete(userId, idempotencyKey, tx.id, {
+        status: 'UNKNOWN',
+        reference: tx.internalReference,
+      } as Record<string, unknown>);
       const updated = await this.transactionsService.findById(tx.id);
       return { transaction: updated ?? tx, status: 'unknown' };
     }

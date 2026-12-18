@@ -21,6 +21,7 @@ import { UsersService } from '../../users/services/users.service';
 import { Transaction } from '../../transactions/entities/transaction.entity';
 import { User } from '../../users/entities/user.entity';
 import { LedgerEntryType, ServiceType, TransactionStatus } from '@vtu/types';
+import { effectiveWalletTier, getTierLimit } from '../../common/compliance/cbn-wallet-limits';
 
 type ReferralSettingsPatch = Partial<Omit<ReferralSettings, 'commission'>> & {
   commission?: Partial<ReferralCommissionSettings>;
@@ -170,6 +171,11 @@ export class ReferralsService {
       const referee = await this.usersService.findByIdOrFail(refereeId);
       if (!referee.referredByUserId) return; // Referred by nobody — nothing to pay
       const referrerId = referee.referredByUserId;
+      if (referrerId === refereeId) return; // Never pay a self-referral
+      const referrer = await this.usersService.findById(referrerId);
+      if (!referrer) return;
+      const referrerLimit = getTierLimit(effectiveWalletTier(referrer)).maxBalanceKobo;
+      const refereeLimit = getTierLimit(effectiveWalletTier(referee)).maxBalanceKobo;
 
       // Hard idempotency: unique (refereeId, trigger) — insert wins, others no-op.
       const insertResult = await this.awardRepo
@@ -198,6 +204,8 @@ export class ReferralsService {
         LedgerEntryType.BONUS,
         `REF-BONUS-${refereeId.slice(0, 8)}-${trigger}`,
         `Referral bonus: ${trigger === ReferralTrigger.REGISTRATION ? 'verified sign-up' : 'referred user made their first purchase'}`,
+        undefined,
+        referrerLimit,
       );
 
       // Optional welcome bonus for the new user.
@@ -208,6 +216,8 @@ export class ReferralsService {
           LedgerEntryType.BONUS,
           `REF-WELCOME-${refereeId.slice(0, 8)}-${trigger}`,
           'Referral welcome bonus',
+          undefined,
+          refereeLimit,
         );
       }
 
@@ -512,6 +522,10 @@ export class ReferralsService {
           continue;
         }
         if (!(await this.walletsService.ledgerReferenceExists(commission.reference))) {
+          const referrer = await this.usersService.findById(commission.referrerId);
+          const referrerLimit = referrer
+            ? getTierLimit(effectiveWalletTier(referrer)).maxBalanceKobo
+            : null;
           await this.walletsService.credit(
             commission.referrerId,
             commission.amountKobo,
@@ -519,6 +533,7 @@ export class ReferralsService {
             commission.reference,
             `Referral commission (${this.serviceLabel(commission.serviceType)})`,
             commission.transactionId,
+            referrerLimit,
           );
         }
         await this.markCommissionCredited(commission.transactionId);
@@ -601,6 +616,10 @@ export class ReferralsService {
     transaction: Transaction,
   ): Promise<void> {
     if (!(await this.walletsService.ledgerReferenceExists(reference))) {
+      const referrer = await this.usersService.findById(referrerId);
+      const referrerLimit = referrer
+        ? getTierLimit(effectiveWalletTier(referrer)).maxBalanceKobo
+        : null;
       await this.walletsService.credit(
         referrerId,
         amountKobo,
@@ -608,6 +627,7 @@ export class ReferralsService {
         reference,
         `Referral commission: ${this.serviceLabel(transaction.serviceType)} purchase by your referral`,
         transaction.id,
+        referrerLimit,
       );
     }
   }

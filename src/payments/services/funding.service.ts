@@ -6,7 +6,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, Repository } from 'typeorm';
+import { DataSource, In, Repository } from 'typeorm';
 import { QueryDeepPartialEntity } from 'typeorm/query-builder/QueryPartialEntity';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
@@ -15,6 +15,7 @@ import { PaymentStatus, LedgerEntryType, WalletStatus, NotificationEvent } from 
 
 import { Payment } from '../entities/payment.entity';
 import { VirtualAccount } from '../entities/virtual-account.entity';
+import { Wallet } from '../../wallets/entities/wallet.entity';
 import { WalletsService } from '../../wallets/services/wallets.service';
 import { NotificationsService } from '../../notifications/services/notifications.service';
 import { UsersService } from '../../users/services/users.service';
@@ -217,6 +218,7 @@ export class FundingService {
     private readonly identityVerificationService: IdentityVerificationService,
     private readonly settingsService: SettingsService,
     private readonly adminAlerts: AdminAlertsService,
+    private readonly dataSource: DataSource,
   ) {}
 
   private async getFundingFee(): Promise<WalletFundingFeeSettings> {
@@ -767,30 +769,6 @@ export class FundingService {
     return this.completePayment(payment, gatewayReference, metadata);
   }
 
-  /** Apply the CBN wallet balance cap before money is added. */
-  private async checkCreditCompliance(
-    payment: Payment,
-    creditAmountKobo: number,
-  ): Promise<{ ok: true } | { ok: false; reason: string }> {
-    const user = await this.usersService.findByIdWithKycOrFail(payment.userId);
-    const wallet = await this.walletsService.findByUserId(payment.userId);
-    if (!wallet) return { ok: false, reason: 'Wallet not found' };
-    if (wallet.status !== WalletStatus.ACTIVE) {
-      return { ok: false, reason: 'Wallet is not active' };
-    }
-    const limit = getTierLimit(effectiveWalletTier(user));
-    if (
-      limit.maxBalanceKobo !== null &&
-      Number(wallet.availableBalance) + creditAmountKobo > limit.maxBalanceKobo
-    ) {
-      return {
-        ok: false,
-        reason: `This funding would pass your Tier ${limit.tier} wallet limit of ${formatNaira(limit.maxBalanceKobo)}. Verify your BVN and NIN to raise your tier.`,
-      };
-    }
-    return { ok: true };
-  }
-
   private async holdPayment(
     payment: Payment,
     reason: string,
@@ -842,64 +820,95 @@ export class FundingService {
       );
     }
 
-    const compliance = await this.checkCreditCompliance(payment, creditAmount);
-    if (!compliance.ok) {
-      return this.holdPayment(payment, compliance.reason, metadata);
-    }
-
+    const user = await this.usersService.findByIdWithKycOrFail(payment.userId);
+    const limit = getTierLimit(effectiveWalletTier(user));
     const paymentMetadata = {
       ...(payment.metadata ?? {}),
       ...(metadata ?? {}),
       feeKobo,
       creditedAmountKobo: creditAmount,
     };
-
-    // Atomic guard: only the first settlement flips PENDING → COMPLETED.
-    const result = await this.paymentRepo
-      .createQueryBuilder()
-      .update(Payment)
-      .set({
-        status: PaymentStatus.COMPLETED,
-        verifiedAt: new Date(),
-        gatewayReference: gatewayReference ?? payment.gatewayReference,
-        metadata: paymentMetadata,
-      } as QueryDeepPartialEntity<Payment>)
-      .where('reference = :reference AND status IN (:...statuses)', {
-        reference: payment.reference,
-        statuses: [PaymentStatus.PENDING, PaymentStatus.PROCESSING, PaymentStatus.ABANDONED],
-      })
-      .execute();
-
-    if ((result.affected ?? 0) === 0) {
-      return false;
-    }
-
     const description =
       payment.gateway === 'monnify' ? 'Wallet funding (bank transfer)' : 'Wallet funding';
 
+    // The status change, balance cap check and wallet credit run in one
+    // transaction, so a crash can never mark a payment paid without crediting.
+    const qr = this.dataSource.createQueryRunner();
+    await qr.connect();
+    await qr.startTransaction();
+    let holdReason: string | null = null;
+    let settled = false;
     try {
-      await this.walletsService.credit(
-        payment.userId,
-        creditAmount,
-        LedgerEntryType.WALLET_FUNDING,
-        payment.reference,
-        description,
-      );
+      const lockedPayment = await qr.manager
+        .createQueryBuilder(Payment, 'p')
+        .setLock('pessimistic_write')
+        .where('p.id = :id', { id: payment.id })
+        .getOne();
+      if (
+        !lockedPayment ||
+        lockedPayment.status === PaymentStatus.COMPLETED ||
+        lockedPayment.status === PaymentStatus.FAILED
+      ) {
+        await qr.rollbackTransaction();
+        return false;
+      }
+      const wallet = await qr.manager
+        .createQueryBuilder(Wallet, 'wallet')
+        .setLock('pessimistic_write')
+        .where('wallet.userId = :userId', { userId: payment.userId })
+        .getOne();
+      if (!wallet) {
+        holdReason = 'Wallet not found';
+      } else if (wallet.status !== WalletStatus.ACTIVE) {
+        holdReason = 'Wallet is not active';
+      } else if (
+        limit.maxBalanceKobo !== null &&
+        Number(wallet.availableBalance) + creditAmount > limit.maxBalanceKobo
+      ) {
+        holdReason = `This funding would pass your Tier ${limit.tier} wallet limit of ${formatNaira(limit.maxBalanceKobo)}. Verify your BVN and NIN to raise your tier.`;
+      }
+
+      if (holdReason) {
+        await qr.rollbackTransaction();
+      } else {
+        await qr.manager.update(
+          Payment,
+          { id: payment.id },
+          {
+            status: PaymentStatus.COMPLETED,
+            verifiedAt: new Date(),
+            gatewayReference: gatewayReference ?? payment.gatewayReference,
+            metadata: paymentMetadata,
+          } as QueryDeepPartialEntity<Payment>,
+        );
+        await this.walletsService.creditWithManager(
+          qr.manager,
+          payment.userId,
+          creditAmount,
+          LedgerEntryType.WALLET_FUNDING,
+          payment.reference,
+          description,
+        );
+        await qr.commitTransaction();
+        settled = true;
+      }
     } catch (error) {
-      // Credit failed after the status flip: put the payment back so a retry
-      // or a manual check can credit it.
-      await this.paymentRepo.update(
-        { reference: payment.reference, status: PaymentStatus.COMPLETED },
-        { status: PaymentStatus.PENDING, verifiedAt: null },
-      );
+      await qr.rollbackTransaction().catch(() => undefined);
       this.logger.error(`Credit failed for funding ${payment.reference}`, error as Error);
       void this.adminAlerts.alert({
         title: 'Wallet credit failed after payment',
-        message: `Payment ${payment.reference} was marked completed but the wallet credit failed for user ${payment.userId} (${formatNaira(creditAmount)}). Error: ${error instanceof Error ? error.message : String(error)}`,
+        message: `Payment ${payment.reference} could not be credited for user ${payment.userId} (${formatNaira(creditAmount)}). Error: ${error instanceof Error ? error.message : String(error)}`,
         metadata: { reference: payment.reference, userId: payment.userId },
       });
       throw error;
+    } finally {
+      await qr.release();
     }
+
+    if (holdReason) {
+      return this.holdPayment(payment, holdReason, metadata);
+    }
+    if (!settled) return false;
 
     const feeLine =
       feeKobo > 0
@@ -922,6 +931,33 @@ export class FundingService {
     const reference = event.data['reference'];
     const gatewayReference = event.data['id'];
     if (typeof reference !== 'string') return;
+    const payment = await this.paymentRepo.findOne({ where: { reference } });
+    if (!payment) {
+      this.logger.warn(`Paystack webhook for unknown reference ${reference}`);
+      return;
+    }
+    const status = String(event.data['status'] ?? '').toLowerCase();
+    if (status && status !== 'success') return;
+    const currency = String(event.data['currency'] ?? 'NGN').toUpperCase();
+    const paidKobo = Math.round(Number(event.data['amount'] ?? 0));
+    if (
+      currency !== 'NGN' ||
+      !Number.isFinite(paidKobo) ||
+      paidKobo !== Math.round(Number(payment.amount))
+    ) {
+      if (
+        payment.status === PaymentStatus.COMPLETED ||
+        payment.status === PaymentStatus.FAILED
+      ) {
+        return;
+      }
+      await this.holdPayment(
+        payment,
+        `Paystack reported ${currency} ${(paidKobo / 100).toFixed(2)} but the payment was for NGN ${(Number(payment.amount) / 100).toFixed(2)}.`,
+        { paystackStatus: status || null, paystackAmountKobo: paidKobo, paystackCurrency: currency },
+      );
+      return;
+    }
     await this.settleSuccessfulPayment(
       reference,
       gatewayReference != null ? String(gatewayReference) : undefined,

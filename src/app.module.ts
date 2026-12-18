@@ -32,6 +32,7 @@ import { PaymentsModule } from './payments/payments.module';
 import { PricingModule } from './pricing/pricing.module';
 import { AnnouncementsModule } from './announcements/announcements.module';
 import { SupportModule } from './support/support.module';
+import { HealthController } from './health.controller';
 
 // Entities
 import { User } from './users/entities/user.entity';
@@ -155,6 +156,7 @@ import { RoleChange } from './admin/entities/role-change.entity';
     AnnouncementsModule,
     SupportModule,
   ],
+  controllers: [HealthController],
   providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],
 })
 export class AppModule {}

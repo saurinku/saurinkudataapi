@@ -113,9 +113,11 @@ export const FUNDING_METHODS_KEY = 'funding_methods';
  * invalidate the cache so changes apply immediately on all instances
  * behind the same process (spec §98 feature flags, §26 configurable pricing).
  */
+const SETTINGS_CACHE_TTL_MS = 10_000;
+
 @Injectable()
 export class SettingsService {
-  private cache = new Map<string, unknown>();
+  private cache = new Map<string, { value: unknown; expiresAt: number }>();
 
   constructor(
     @InjectRepository(PlatformSetting)
@@ -208,10 +210,13 @@ export class SettingsService {
   }
 
   async get<T>(key: string): Promise<T | null> {
-    if (this.cache.has(key)) return this.cache.get(key) as T;
+    const cached = this.cache.get(key);
+    if (cached && cached.expiresAt > Date.now()) return cached.value as T;
     const row = await this.settingRepo.findOne({ where: { key } });
     const value = row ? (row.value as T) : null;
-    if (row) this.cache.set(key, value);
+    if (row) {
+      this.cache.set(key, { value, expiresAt: Date.now() + SETTINGS_CACHE_TTL_MS });
+    }
     return value;
   }
 
@@ -225,7 +230,7 @@ export class SettingsService {
       const created = this.settingRepo.create({ key, value, description: description ?? null });
       await this.settingRepo.save(created);
     }
-    this.cache.set(key, value);
+    this.cache.set(key, { value, expiresAt: Date.now() + SETTINGS_CACHE_TTL_MS });
   }
 
   /** Test helper / admin reset. */

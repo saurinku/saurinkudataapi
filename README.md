@@ -28,15 +28,18 @@ NestJS API for SaurinkuData: accounts, KYC, wallets, Monnify and Paystack fundin
    npm install
    ```
 
-4. Run the SQL migrations listed in `GO_LIVE_CHECKLIST.md` section 1, or use the TypeORM migration scripts:
+4. Run the database migrations. On an empty database this creates the full schema first, then runs the incremental SQL files:
 
    ```bash
    npm run migration:run
    ```
 
-5. Seed the first admin user (optional for local work):
+5. Seed the super admin user. Strong values are required; the seed never changes the schema and never adds a test balance:
 
    ```bash
+   INITIAL_ADMIN_EMAIL="you@yourdomain.com" \
+   INITIAL_ADMIN_PASSWORD="a-long-random-password" \
+   INITIAL_ADMIN_PIN="4826" \
    npm run seed
    ```
 
@@ -51,7 +54,7 @@ npm run build
 npm run start:prod
 ```
 
-The API listens on port `3000` by default (`APP_PORT`) with the prefix `/api/v1`. Swagger docs are served under `/api/v1/docs` when enabled.
+The API listens on port `3000` by default (`APP_PORT`) with the prefix `/api/v1`. Swagger docs are served under `/api/docs` when enabled (development only). Health check: `GET /api/v1/health`.
 
 ## Background jobs
 

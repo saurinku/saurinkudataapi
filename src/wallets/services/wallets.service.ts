@@ -1,6 +1,6 @@
 import { Injectable, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, DataSource } from 'typeorm';
+import { Repository, DataSource, EntityManager } from 'typeorm';
 import { Wallet } from '../entities/wallet.entity';
 import { LedgerEntry } from '../../ledger/entities/ledger-entry.entity';
 import { User } from '../../users/entities/user.entity';
@@ -121,31 +121,86 @@ export class WalletsService {
     }
   }
 
-  async credit(userId: string, amount: number, entryType: LedgerEntryType, reference: string, description: string, transactionId?: string): Promise<{ wallet: Wallet; ledgerEntry: LedgerEntry }> {
-    const amountKobo = this.normalizeAmount(amount, 'credit');
+  async credit(
+    userId: string,
+    amount: number,
+    entryType: LedgerEntryType,
+    reference: string,
+    description: string,
+    transactionId?: string,
+    maxBalanceKobo?: number | null,
+  ): Promise<{ wallet: Wallet; ledgerEntry: LedgerEntry }> {
     const qr = this.dataSource.createQueryRunner();
     await qr.connect();
     await qr.startTransaction();
     try {
-      const wallet = await qr.manager.createQueryBuilder(Wallet, 'wallet').setLock('pessimistic_write').where('wallet.userId = :userId', { userId }).getOne();
-      if (!wallet) throw new NotFoundException('Wallet not found');
-      if (wallet.status !== WalletStatus.ACTIVE) throw new BadRequestException('Wallet is not active');
-      const balanceBefore = Number(wallet.availableBalance);
-      const balanceAfter = balanceBefore + amountKobo;
-      wallet.availableBalance = balanceAfter;
-      wallet.ledgerBalance = Number(wallet.ledgerBalance) + amountKobo;
-      wallet.version += 1;
-      await qr.manager.save(wallet);
-      const ledgerEntry = qr.manager.create(LedgerEntry, { walletId: wallet.id, transactionId: transactionId || null, type: entryType, direction: LedgerDirection.CREDIT, amount: amountKobo, balanceBefore, balanceAfter, reference, description });
-      await qr.manager.save(ledgerEntry);
+      const result = await this.creditWithManager(
+        qr.manager,
+        userId,
+        amount,
+        entryType,
+        reference,
+        description,
+        transactionId,
+        maxBalanceKobo,
+      );
       await qr.commitTransaction();
-      return { wallet, ledgerEntry };
+      return result;
     } catch (error) {
       await qr.rollbackTransaction();
       throw error;
     } finally {
       await qr.release();
     }
+  }
+
+  /** Credit inside an existing database transaction (locks the wallet row). */
+  async creditWithManager(
+    manager: EntityManager,
+    userId: string,
+    amount: number,
+    entryType: LedgerEntryType,
+    reference: string,
+    description: string,
+    transactionId?: string,
+    maxBalanceKobo?: number | null,
+  ): Promise<{ wallet: Wallet; ledgerEntry: LedgerEntry }> {
+    const amountKobo = this.normalizeAmount(amount, 'credit');
+    const wallet = await manager
+      .createQueryBuilder(Wallet, 'wallet')
+      .setLock('pessimistic_write')
+      .where('wallet.userId = :userId', { userId })
+      .getOne();
+    if (!wallet) throw new NotFoundException('Wallet not found');
+    if (wallet.status !== WalletStatus.ACTIVE) throw new BadRequestException('Wallet is not active');
+    const balanceBefore = Number(wallet.availableBalance);
+    const balanceAfter = balanceBefore + amountKobo;
+    if (
+      maxBalanceKobo !== null &&
+      maxBalanceKobo !== undefined &&
+      balanceAfter > maxBalanceKobo
+    ) {
+      throw new BadRequestException(
+        `This would pass your wallet limit of ${formatNaira(maxBalanceKobo)}.`,
+      );
+    }
+    wallet.availableBalance = balanceAfter;
+    wallet.ledgerBalance = Number(wallet.ledgerBalance) + amountKobo;
+    wallet.version += 1;
+    await manager.save(wallet);
+    const ledgerEntry = manager.create(LedgerEntry, {
+      walletId: wallet.id,
+      transactionId: transactionId || null,
+      type: entryType,
+      direction: LedgerDirection.CREDIT,
+      amount: amountKobo,
+      balanceBefore,
+      balanceAfter,
+      reference,
+      description,
+    });
+    await manager.save(ledgerEntry);
+    return { wallet, ledgerEntry };
   }
 
   /**

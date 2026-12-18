@@ -5,7 +5,7 @@ export const airtimePurchaseSchema = z
   .object({
     networkCode: z.string().min(1).max(10),
     phoneNumber: phoneNumberSchema,
-    amount: z.number().int().positive(), // in kobo
+    amount: z.number().int().positive().max(50_000_00), // in kobo, cap ₦50,000
     pin: z.string().length(4).regex(/^\d{4}$/, 'Invalid transaction PIN'),
   })
   .strict();
@@ -64,7 +64,7 @@ export const electricityPaySchema = z
     providerCode: z.string().min(1).max(20),
     meterNumber: z.string().min(1).max(20).trim(),
     meterType: z.enum(['PREPAID', 'POSTPAID']),
-    amount: z.number().int().positive(), // in kobo
+    amount: z.number().int().positive().max(50_000_00), // in kobo, cap ₦50,000
     validity: z.string().optional(),
     pin: z.string().length(4).regex(/^\d{4}$/, 'Invalid transaction PIN'),
   })

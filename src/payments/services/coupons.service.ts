@@ -14,6 +14,7 @@ import { NotificationsService } from '../../notifications/services/notifications
 import { UsersService } from '../../users/services/users.service';
 import { User } from '../../users/entities/user.entity';
 import { SettingsService } from '../../settings/services/settings.service';
+import { effectiveWalletTier, getTierLimit } from '../../common/compliance/cbn-wallet-limits';
 
 export interface CouponAdminView {
   id: string;
@@ -162,6 +163,15 @@ export class CouponsService {
     }
 
     const wallet = await this.walletsService.findByUserIdOrFail(userId);
+    const tierLimit = getTierLimit(effectiveWalletTier(user));
+    if (
+      tierLimit.maxBalanceKobo !== null &&
+      Number(wallet.availableBalance) + coupon.amountKobo > tierLimit.maxBalanceKobo
+    ) {
+      throw new BadRequestException(
+        `This coupon would pass your Tier ${tierLimit.tier} wallet limit of ₦${(tierLimit.maxBalanceKobo / 100).toLocaleString('en-NG')}. Complete KYC to raise your tier.`,
+      );
+    }
 
     const reference = `COUPON-${coupon.id}`;
     const now = new Date();
@@ -190,6 +200,8 @@ export class CouponsService {
           entryType,
           reference,
           `Coupon funding (${coupon.code})`,
+          undefined,
+          tierLimit.maxBalanceKobo,
         );
       }
       await this.paymentRepo.save(
@@ -336,9 +348,9 @@ export class CouponsService {
     let code: string;
     if (input.code && input.code.trim()) {
       code = input.code.trim().toUpperCase();
-      if (!/^[A-Z0-9_-]{4,24}$/.test(code)) {
+      if (!/^[A-Z0-9_-]{8,24}$/.test(code)) {
         throw new BadRequestException(
-          'Coupon code must be 4 to 24 characters (letters, numbers, dash or underscore).',
+          'Coupon code must be 8 to 24 characters (letters, numbers, dash or underscore).',
         );
       }
       const taken = await this.couponRepo.findOne({ where: { code } });
@@ -617,26 +629,26 @@ export class CouponsService {
   }
 
   async void(id: string): Promise<CouponAdminView> {
-    const coupon = await this.couponRepo.findOne({ where: { id } });
-    if (!coupon) throw new NotFoundException('Coupon not found');
-    if (coupon.status !== 'ACTIVE') {
+    const result = await this.couponRepo.update({ id, status: 'ACTIVE' }, { status: 'VOID' });
+    if (!result.affected) {
+      const coupon = await this.couponRepo.findOne({ where: { id } });
+      if (!coupon) throw new NotFoundException('Coupon not found');
       throw new BadRequestException('Only an active coupon can be voided.');
     }
-    coupon.status = 'VOID';
-    await this.couponRepo.save(coupon);
+    const coupon = await this.couponRepo.findOneOrFail({ where: { id } });
     const [view] = await this.toAdminViews([coupon]);
     return view!;
   }
 
   /** Admin / finance: end an active coupon early. */
   async expire(id: string): Promise<CouponAdminView> {
-    const coupon = await this.couponRepo.findOne({ where: { id } });
-    if (!coupon) throw new NotFoundException('Coupon not found');
-    if (coupon.status !== 'ACTIVE') {
+    const result = await this.couponRepo.update({ id, status: 'ACTIVE' }, { status: 'EXPIRED' });
+    if (!result.affected) {
+      const coupon = await this.couponRepo.findOne({ where: { id } });
+      if (!coupon) throw new NotFoundException('Coupon not found');
       throw new BadRequestException('Only an active coupon can be expired.');
     }
-    coupon.status = 'EXPIRED';
-    await this.couponRepo.save(coupon);
+    const coupon = await this.couponRepo.findOneOrFail({ where: { id } });
     const [view] = await this.toAdminViews([coupon]);
     return view!;
   }
@@ -656,7 +668,13 @@ export class CouponsService {
     from?: string | null;
     to?: string | null;
   }): Promise<string> {
-    const coupons = await this.list(filter);
+    const { from, to } = this.parseDateRange(filter);
+    const qb = this.couponRepo.createQueryBuilder('c');
+    if (filter?.batchId) qb.andWhere('c.batchId = :batchId', { batchId: filter.batchId });
+    if (from) qb.andWhere('c.createdAt >= :from', { from });
+    if (to) qb.andWhere('c.createdAt <= :to', { to });
+    qb.orderBy('c.createdAt', 'DESC');
+    const coupons = await this.toAdminViews(await qb.getMany());
     const header = [
       'Code',
       'Amount (NGN)',

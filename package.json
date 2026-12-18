@@ -33,7 +33,7 @@
     "test:cov": "jest --coverage",
     "test:e2e": "jest --config ./test/jest-e2e.json",
     "migration:generate": "npm run build:packages && typeorm-ts-node-commonjs migration:generate -d src/database/data-source.ts",
-    "migration:run": "npm run build:packages && typeorm-ts-node-commonjs migration:run -d src/database/data-source.ts",
+    "migration:run": "node scripts/run-migrations.js",
     "migration:revert": "npm run build:packages && typeorm-ts-node-commonjs migration:revert -d src/database/data-source.ts",
     "seed": "npm run build:packages && ts-node src/database/seeds/seed.ts"
   },

@@ -1,4 +1,4 @@
-import { Controller, Post, Param, UseGuards, ParseUUIDPipe } from '@nestjs/common';
+import { Controller, ForbiddenException, Post, Param, UseGuards, ParseUUIDPipe } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 import { Throttle } from '@nestjs/throttler';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
@@ -31,7 +31,7 @@ export class RequeryController {
       [UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.FINANCE].includes(role),
     );
     if (!isAdmin && tx.userId !== userId) {
-      return { success: false, error: { code: 'FORBIDDEN', message: 'Access denied' } };
+      throw new ForbiddenException('Access denied');
     }
 
     const action = await this.reconciliationService.reconcileOne(id);

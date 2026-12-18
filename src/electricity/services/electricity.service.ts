@@ -1,4 +1,4 @@
-import { Injectable, BadRequestException } from '@nestjs/common';
+import { Injectable, BadRequestException, ConflictException } from '@nestjs/common';
 import { WalletsService } from '../../wallets/services/wallets.service';
 import { RefundsService } from '../../wallets/services/refunds.service';
 import { TransactionsService } from '../../transactions/services/transactions.service';
@@ -129,9 +129,12 @@ export class ElectricityService {
     idempotencyKey: string,
   ): Promise<{ transaction: unknown; status: string }> {
     const existing = await this.idempotencyService.check(userId, idempotencyKey, '/electricity/pay', dto);
-    if (existing?.status === 'COMPLETED' && existing.transactionId) {
-      const tx = await this.transactionsService.findById(existing.transactionId);
-      if (tx) return { transaction: tx, status: 'existing' };
+    if (existing) {
+      if (existing.transactionId) {
+        const tx = await this.transactionsService.findById(existing.transactionId);
+        if (tx) return { transaction: tx, status: 'existing' };
+      }
+      throw new ConflictException('This request is already being processed. Please wait.');
     }
 
     // Verify transaction PIN before any money movement
@@ -196,6 +199,10 @@ export class ElectricityService {
       await this.transactionsService.updateStatus(tx.id, TransactionStatus.FAILED, {
         failureReason: message,
       });
+      await this.idempotencyService.complete(userId, idempotencyKey, tx.id, {
+        status: 'FAILED',
+        reference: tx.internalReference,
+      } as Record<string, unknown>);
       throw new BadRequestException(message);
     }
 
@@ -255,9 +262,17 @@ export class ElectricityService {
           return { transaction: settled, status: 'success' };
         }
         if (settled?.status === TransactionStatus.FAILED) {
+          await this.idempotencyService.complete(userId, idempotencyKey, tx.id, {
+            status: 'FAILED',
+            reference: tx.internalReference,
+          } as Record<string, unknown>);
           return { transaction: settled, status: 'failed' };
         }
         const updated = settled ?? (await this.transactionsService.findById(tx.id)) ?? tx;
+        await this.idempotencyService.complete(userId, idempotencyKey, tx.id, {
+          status: 'UNKNOWN',
+          reference: tx.internalReference,
+        } as Record<string, unknown>);
         return { transaction: updated, status: 'unknown' };
       } else {
         // Claim the terminal transition atomically so a concurrent
@@ -275,6 +290,10 @@ export class ElectricityService {
             reason: `Refund for failed electricity payment: ${tx.internalReference}`,
           });
         }
+        await this.idempotencyService.complete(userId, idempotencyKey, tx.id, {
+          status: 'FAILED',
+          reference: tx.internalReference,
+        } as Record<string, unknown>);
         const updated = await this.transactionsService.findById(tx.id);
         return { transaction: updated ?? tx, status: 'failed' };
       }
@@ -283,6 +302,10 @@ export class ElectricityService {
       await this.transactionsService.updateStatus(tx.id, TransactionStatus.UNKNOWN, {
         failureReason: errorMessage,
       });
+      await this.idempotencyService.complete(userId, idempotencyKey, tx.id, {
+        status: 'UNKNOWN',
+        reference: tx.internalReference,
+      } as Record<string, unknown>);
       const updated = await this.transactionsService.findById(tx.id);
       return { transaction: updated ?? tx, status: 'unknown' };
     }

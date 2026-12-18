@@ -4,16 +4,25 @@ Work through this list on the production server before opening the platform.
 
 ## 1. Database migrations
 
-Run these four SQL files on the production database, in this order:
+Run the migration runner on the production database:
+
+```bash
+cd apps/api
+DATABASE_URL="postgresql://..." npm run migration:run
+```
+
+The runner creates the full schema from `src/database/migrations/00000000000000_full_schema.sql` when the database is empty, then runs these four SQL files in order:
 
 1. `src/database/migrations/20261216_production_kyc.sql`
 2. `src/database/migrations/20261217_funding_methods_coupons.sql`
 3. `src/database/migrations/20261218_coupon_ledger_type.sql`
 4. `src/database/migrations/20261219_coupon_bulk_event.sql`
 
-Each file is safe to run again (uses `IF NOT EXISTS` / guarded updates).
+The four incremental files are safe to run again (uses `IF NOT EXISTS` / guarded updates). The full schema file is only for an empty database.
 
-## 2. Production environment variables
+After truncating data, keep the schema. Do not drop tables.
+
+## 2. Production environment variables (`apps/api`)
 
 The API refuses to start in production when any of these is missing or unsafe:
 
@@ -25,19 +34,35 @@ The API refuses to start in production when any of these is missing or unsafe:
 - `FUNDING_SIMULATION=false`
 - `FUNDING_PROVIDER`: `monnify` or `paystack` (not `simulated`) with live keys
 - `MONNIFY_BASE_URL`: live URL (no `sandbox`)
-- `PAYSTACK_SECRET_KEY`: live key (`sk_live_...`)
+- `PAYSTACK_SECRET_KEY`: live key (`sk_live_...`) when Paystack is used. The Paystack webhook signature is checked with this same secret key.
 - `VTPASS_ENV=production`, `PAIRGATE_TEST_MODE=false`
 - `RESEND_API_KEY`, `MAIL_FROM`: so coupon, admin alert and account emails deliver
 - `COOKIE_SAMESITE` / `COOKIE_DOMAIN` (set when the web app and API are on different hosts)
 
-Rotate any vendor key that was ever shared in chat or committed. Check `.env` now.
+Rotate any vendor key that was ever shared in chat or committed. Check `apps/api/.env` now.
 
 ## 3. Webhooks
 
 Register these public URLs with each provider:
 
 - Monnify: `https://<api-host>/api/v1/wallet/funding/webhook/monnify` (set `MONNIFY_WEBHOOK_SECRET`; if unset, the Monnify secret key is used). On the Monnify dashboard, tick **Transaction completion** only. The API handles `SUCCESSFUL_TRANSACTION` and ignores the other event types. The Monnify requery job (section 6) is the safety net for a missed webhook.
-- Paystack: `https://<api-host>/api/v1/wallet/funding/webhook` (set `PAYSTACK_WEBHOOK_SECRET`)
+- Paystack: `https://<api-host>/api/v1/wallet/funding/webhook` (the signature is checked with `PAYSTACK_SECRET_KEY`; `PAYSTACK_WEBHOOK_SECRET` is not used)
+
+## 3b. Seed the super admin (after truncating data)
+
+Run the seed once with strong values. It never changes the schema and never adds a test balance. It creates only the super admin user (with a zero-balance wallet) and the reference providers/products.
+
+```bash
+cd apps/api
+NODE_ENV=production \
+DATABASE_URL="postgresql://..." \
+INITIAL_ADMIN_EMAIL="you@yourdomain.com" \
+INITIAL_ADMIN_PASSWORD="a-long-random-password" \
+INITIAL_ADMIN_PIN="4826" \
+npm run seed
+```
+
+The seed refuses weak or default values. After the admin is created, you may delete `src/database/seeds/seed.ts` and remove the `seed` script from `package.json` so it cannot be run again in production.
 
 ## 4. Admin and finance checks in the browser
 

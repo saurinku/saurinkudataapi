@@ -1,13 +1,43 @@
 import { DataSource } from 'typeorm';
 import * as argon2 from 'argon2';
 
+/**
+ * Safe production seed.
+ *
+ * - Never changes the schema (synchronize is always off).
+ * - Never creates a test balance or a weak default admin.
+ * - Creates only the super admin user (with a zero-balance wallet) and the
+ *   reference rows the app needs (providers, education and insurance options).
+ *
+ * Required environment variables:
+ *   INITIAL_ADMIN_EMAIL, INITIAL_ADMIN_PASSWORD (12+ chars), INITIAL_ADMIN_PIN (4 digits)
+ */
 async function seed() {
+  const email = (process.env['INITIAL_ADMIN_EMAIL'] ?? '').trim().toLowerCase();
+  const password = process.env['INITIAL_ADMIN_PASSWORD'] ?? '';
+  const pin = process.env['INITIAL_ADMIN_PIN'] ?? '';
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error('Set a valid INITIAL_ADMIN_EMAIL before seeding.');
+  }
+  if (
+    password.length < 12 ||
+    password === 'ChangeMe123!' ||
+    /change-in-production|changeme/i.test(password)
+  ) {
+    throw new Error('Set a strong INITIAL_ADMIN_PASSWORD (12+ characters) before seeding.');
+  }
+  if (!/^\d{4}$/.test(pin) || pin === '1234' || pin === '0000') {
+    throw new Error('Set a non-default 4-digit INITIAL_ADMIN_PIN before seeding.');
+  }
+
   const dataSource = new DataSource({
     type: 'postgres',
-    url: process.env['DATABASE_URL'] || 'postgresql://vtu_user:vtu_password@localhost:5432/vtu_platform',
+    url:
+      process.env['DATABASE_URL'] ||
+      'postgresql://vtu_user:vtu_password@localhost:5432/vtu_platform',
     entities: ['src/**/*.entity.ts'],
-    // Never let a seed run alter the production schema.
-    synchronize: process.env['NODE_ENV'] !== 'production',
+    synchronize: false,
   });
 
   await dataSource.initialize();
@@ -18,77 +48,52 @@ async function seed() {
   await queryRunner.startTransaction();
 
   try {
-    // No catalogue is seeded here. Data plans, cable plans and electricity discos
-    // are shown from the routed aggregator's live catalogue and priced by
-    // PricingService, so local copies would only be stale dummy rows that
-    // nothing reads.
+    const passwordHash = await argon2.hash(password);
+    const pinHash = await argon2.hash(pin);
 
-    const isProduction = process.env['NODE_ENV'] === 'production';
-    const adminEmail = process.env['INITIAL_ADMIN_EMAIL'] || 'admin@vtu-platform.com';
-    const configuredPassword = process.env['INITIAL_ADMIN_PASSWORD'];
-    const configuredPin = process.env['INITIAL_ADMIN_PIN'];
-    if (isProduction) {
-      if (!configuredPassword || configuredPassword === 'ChangeMe123!' || configuredPassword.length < 12) {
-        throw new Error('Set a strong INITIAL_ADMIN_PASSWORD (12+ characters) before seeding production.');
-      }
-      if (!configuredPin || !/^\d{4,6}$/.test(configuredPin) || configuredPin === '1234') {
-        throw new Error('Set a non-default INITIAL_ADMIN_PIN (4-6 digits) before seeding production.');
-      }
-    }
-    const adminPassword = configuredPassword || 'ChangeMe123!';
-    const adminPin = configuredPin || '1234';
-    const adminHash = await argon2.hash(adminPassword);
-    const adminPinHash = await argon2.hash(adminPin);
-
-    await queryRunner.query(
-      `INSERT INTO users ("firstName", "lastName", email, phone, "passwordHash", "pinHash", status, "emailVerified", "phoneVerified", role, "createdAt", "updatedAt")
-       VALUES ($1, $2, $3, $4, $5, $6, 'ACTIVE', true, true, 'SUPER_ADMIN', NOW(), NOW())
-       ON CONFLICT (email) DO UPDATE SET "pinHash" = EXCLUDED."pinHash" WHERE users."pinHash" IS NULL`,
-      ['Admin', 'User', adminEmail, '+2348000000000', adminHash, adminPinHash],
+    const existingAdmin = await queryRunner.query(
+      `SELECT id FROM users WHERE email = $1 LIMIT 1`,
+      [email],
     );
-    console.log('Admin user seeded (' + adminEmail + ')');
-
-    // ── Admin wallet with a development float (never in production) ──
-    const adminRows = isProduction
-      ? []
-      : await queryRunner.query(`SELECT id FROM users WHERE email = $1 LIMIT 1`, [adminEmail]);
-    if (adminRows.length > 0) {
-      const adminId: string = adminRows[0].id;
-      const fundingAmount = 100_000_000; // ₦1,000,000 in kobo — dev float for testing purchases
-      const insertedWallet = await queryRunner.query(
-        `INSERT INTO wallets ("userId", currency, "availableBalance", "ledgerBalance", status, version, "createdAt", "updatedAt")
-         VALUES ($1, 'NGN', $2, $2, 'ACTIVE', 0, NOW(), NOW())
-         ON CONFLICT ("userId") DO NOTHING
+    let adminId: string;
+    if (existingAdmin.length > 0) {
+      adminId = existingAdmin[0].id;
+      console.log('Super admin already exists; leaving the account unchanged.');
+    } else {
+      const inserted = await queryRunner.query(
+        `INSERT INTO users ("firstName", "lastName", email, phone, "passwordHash", "pinHash", status, "emailVerified", "phoneVerified", role, roles, "createdAt", "updatedAt")
+         VALUES ($1, $2, $3, $4, $5, $6, 'ACTIVE', true, true, 'SUPER_ADMIN', ARRAY['SUPER_ADMIN']::text[], NOW(), NOW())
          RETURNING id`,
-        [adminId, fundingAmount],
+        ['Admin', 'User', email, '+2348000000000', passwordHash, pinHash],
       );
-      if (insertedWallet.length > 0) {
-        const walletId: string = insertedWallet[0].id;
-        await queryRunner.query(
-          `INSERT INTO ledger_entries ("walletId", "transactionId", type, direction, amount, "balanceBefore", "balanceAfter", reference, description)
-           VALUES ($1, NULL, 'WALLET_FUNDING', 'CREDIT', $2, 0, $2, 'SEED-ADMIN-FUNDING', 'Development seed funding for admin wallet')`,
-          [walletId, fundingAmount],
-        );
-        console.log('Admin wallet seeded (₦1,000,000 dev float)');
-      } else {
-        console.log('Admin wallet already exists — skipping');
-      }
+      adminId = inserted[0].id;
+      console.log('Super admin created (' + email + ')');
     }
 
-    // Seed WAEC education products (source: https://vtpass.com/documentation/waec-result-checker-api/)
+    // The admin needs a wallet for the wallet pages and purchase checks.
+    await queryRunner.query(
+      `INSERT INTO wallets ("userId", currency, "availableBalance", "ledgerBalance", status, version, "createdAt", "updatedAt")
+       VALUES ($1, 'NGN', 0, 0, 'ACTIVE', 0, NOW(), NOW())
+       ON CONFLICT ("userId") DO NOTHING`,
+      [adminId],
+    );
+
+    // Reference rows the app needs. No test balances are created.
     const educationProducts = [
       { name: 'WAEC Result Checker PIN (WASSCE)', productCode: 'waec', variationCode: 'waecdirect', sellingPrice: 90000, displayOrder: 1 },
     ];
     for (const p of educationProducts) {
       await queryRunner.query(
         `INSERT INTO education_products ("productCode", "variationCode", name, "costPrice", "sellingPrice", "isActive", "displayOrder", "createdAt", "updatedAt")
-         VALUES ($1, $2, $3, $4, $5, true, $6, NOW(), NOW()) ON CONFLICT DO NOTHING`,
+         SELECT $1::varchar, $2::varchar, $3::varchar, $4::bigint, $5::bigint, true, $6::int, NOW(), NOW()
+         WHERE NOT EXISTS (
+           SELECT 1 FROM education_products WHERE "productCode" = $1::varchar AND "variationCode" = $2::varchar
+         )`,
         [p.productCode, p.variationCode, p.name, p.sellingPrice, p.sellingPrice, p.displayOrder],
       );
     }
     console.log('Education products seeded');
 
-    // Seed third-party motor insurance options (source: https://vtpass.com/documentation/third-party-insurance/)
     const insuranceOptions = [
       { name: 'Third-Party Motor Insurance — Private', productCode: 'ui-insure', variationCode: '1', sellingPrice: 300000, displayOrder: 1 },
       { name: 'Third-Party Motor Insurance — Commercial', productCode: 'ui-insure', variationCode: '2', sellingPrice: 500000, displayOrder: 2 },
@@ -98,37 +103,26 @@ async function seed() {
     for (const o of insuranceOptions) {
       await queryRunner.query(
         `INSERT INTO insurance_options ("productCode", "variationCode", name, "costPrice", "sellingPrice", "isActive", "displayOrder", "createdAt", "updatedAt")
-         VALUES ($1, $2, $3, $4, $5, true, $6, NOW(), NOW()) ON CONFLICT DO NOTHING`,
+         SELECT $1::varchar, $2::varchar, $3::varchar, $4::bigint, $5::bigint, true, $6::int, NOW(), NOW()
+         WHERE NOT EXISTS (
+           SELECT 1 FROM insurance_options WHERE "productCode" = $1::varchar AND "variationCode" = $2::varchar
+         )`,
         [o.productCode, o.variationCode, o.name, o.sellingPrice, o.sellingPrice, o.displayOrder],
       );
     }
     console.log('Insurance options seeded');
 
-    // Real aggregators are seeded active so they can receive traffic
-    // VTPass requires credentials in environment variables to be functional
     await queryRunner.query(
       `INSERT INTO providers (name, "code", status, "supportedServices", priority, "isDefault", "isActive", "createdAt", "updatedAt")
        VALUES ($1, $2, 'UP', $3, 5, true, true, NOW(), NOW()) ON CONFLICT ("code") DO NOTHING`,
       ['VTPass', 'vtpass', ['AIRTIME', 'DATA', 'CABLE', 'ELECTRICITY', 'EDUCATION', 'INSURANCE']],
     );
-    console.log('VTPass provider seeded (active - configure credentials to use)');
-
-    // AlrahuzData — appears in dashboard routing once ALRAHUZ_API_KEY is set.
-    // Priority 4 keeps auto-routing on VTPass unless Alrahuz is chosen explicitly.
     await queryRunner.query(
       `INSERT INTO providers (name, "code", status, "supportedServices", priority, "isDefault", "isActive", "createdAt", "updatedAt")
        VALUES ($1, $2, 'UP', $3, 4, false, true, NOW(), NOW()) ON CONFLICT ("code") DO NOTHING`,
       ['AlrahuzData', 'alrahuz', ['AIRTIME', 'DATA', 'CABLE', 'ELECTRICITY']],
     );
-    console.log('AlrahuzData provider seeded (configure ALRAHUZ_API_KEY to use)');
-
-    // Pairgate is commented out - use VTPass or configure real credentials
-    // await queryRunner.query(
-    //   `INSERT INTO providers (name, "code", status, "supportedServices", priority, "isDefault", "isActive", "createdAt", "updatedAt")
-    //      VALUES ($1, $2, 'UP', $3, 5, false, true, NOW(), NOW()) ON CONFLICT ("code") DO UPDATE SET "isActive" = true`,
-    //      ['Pairgate', 'pairgate', ['AIRTIME', 'DATA', 'CABLE', 'ELECTRICITY']]
-    //   );
-    // console.log('Pairgate provider seeded (active by default in this workspace)');
+    console.log('Providers seeded');
 
     await queryRunner.commitTransaction();
     console.log('Seeding completed successfully!');
