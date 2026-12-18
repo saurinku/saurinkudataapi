@@ -19,7 +19,7 @@
     "testEnvironment": "node"
   },
   "scripts": {
-    "build:packages": "npm run build -w packages/types -w packages/utils -w packages/validation",
+    "build:packages": "node scripts/build-packages.js",
     "prebuild": "rimraf dist",
     "build": "npm run build:packages && nest build",
     "format": "prettier --write \"src/**/*.ts\"",
