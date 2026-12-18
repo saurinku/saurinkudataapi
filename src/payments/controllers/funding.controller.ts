@@ -6,6 +6,7 @@ import {
   HttpCode,
   HttpStatus,
   Logger,
+  Param,
   Post,
   RawBodyRequest,
   Req,
@@ -93,6 +94,28 @@ export class FundingController {
   ) {
     const result = await this.fundingService.createDynamicAccount(userId, dto.amount);
     return { success: true, data: result };
+  }
+
+  /**
+   * Customer check for one of their own Monnify payments. Used after a
+   * transfer to a one-time dynamic account, when the webhook has not arrived.
+   * Monnify is asked for the real status and the wallet is credited if paid.
+   */
+  @Post('payments/:reference/requery')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(AuthGuard('jwt'))
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Check one of my Monnify payments and credit it if paid' })
+  async requeryPayment(
+    @CurrentUser('id') userId: string,
+    @Param('reference') reference: string,
+  ) {
+    const data = await this.fundingService.requeryMonnifyPaymentForCustomer(
+      userId,
+      reference,
+    );
+    return { success: true, message: data.message, data };
   }
 
   /**

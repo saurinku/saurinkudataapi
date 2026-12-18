@@ -1080,6 +1080,18 @@ export class FundingService {
     return this.requeryMonnifyPaymentRecord(payment);
   }
 
+  /** Customer check for one of their own payments (for example a dynamic account). */
+  async requeryMonnifyPaymentForCustomer(
+    userId: string,
+    reference: string,
+  ): Promise<FundingRequeryResult> {
+    const payment = await this.paymentRepo.findOne({
+      where: { reference, userId },
+    });
+    if (!payment) throw new NotFoundException('Payment not found');
+    return this.requeryMonnifyPaymentRecord(payment);
+  }
+
   /**
    * Monnify payments a staff member may want to check: newest first, filtered
    * by status (OPEN = pending, processing or abandoned) and a text search.
