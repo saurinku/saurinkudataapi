@@ -116,6 +116,19 @@ export interface LandingPageSettings {
   heroTitle: string | null;
   heroSubtitle: string | null;
   announcementText: string | null;
+  ctaTitle: string | null;
+  ctaSubtitle: string | null;
+  servicesIntro: string | null;
+  faqIntro: string | null;
+  seoTitle: string | null;
+  seoDescription: string | null;
+  seoImage: string | null;
+}
+
+export interface LandingAnalytics {
+  views: number;
+  clicks: number;
+  signups: number;
 }
 
 export const DEFAULT_LANDING_PAGE_SETTINGS: LandingPageSettings = {
@@ -126,9 +139,17 @@ export const DEFAULT_LANDING_PAGE_SETTINGS: LandingPageSettings = {
   heroTitle: null,
   heroSubtitle: null,
   announcementText: null,
+  ctaTitle: null,
+  ctaSubtitle: null,
+  servicesIntro: null,
+  faqIntro: null,
+  seoTitle: null,
+  seoDescription: null,
+  seoImage: null,
 };
 
 export const LANDING_PAGE_KEY = 'landing_page';
+export const LANDING_ANALYTICS_KEY = 'landing_analytics';
 
 /**
  * Global key-value settings store. Cached in memory; admin updates
@@ -222,6 +243,13 @@ export class SettingsService {
       heroTitle: clean(stored?.heroTitle),
       heroSubtitle: clean(stored?.heroSubtitle),
       announcementText: clean(stored?.announcementText),
+      ctaTitle: clean(stored?.ctaTitle),
+      ctaSubtitle: clean(stored?.ctaSubtitle),
+      servicesIntro: clean(stored?.servicesIntro),
+      faqIntro: clean(stored?.faqIntro),
+      seoTitle: clean(stored?.seoTitle),
+      seoDescription: clean(stored?.seoDescription),
+      seoImage: clean(stored?.seoImage),
     };
   }
 
@@ -247,9 +275,35 @@ export class SettingsService {
       heroTitle: clean(patch.heroTitle, current.heroTitle),
       heroSubtitle: clean(patch.heroSubtitle, current.heroSubtitle),
       announcementText: clean(patch.announcementText, current.announcementText),
+      ctaTitle: clean(patch.ctaTitle, current.ctaTitle),
+      ctaSubtitle: clean(patch.ctaSubtitle, current.ctaSubtitle),
+      servicesIntro: clean(patch.servicesIntro, current.servicesIntro),
+      faqIntro: clean(patch.faqIntro, current.faqIntro),
+      seoTitle: clean(patch.seoTitle, current.seoTitle),
+      seoDescription: clean(patch.seoDescription, current.seoDescription),
+      seoImage: clean(patch.seoImage, current.seoImage),
     };
     await this.set(LANDING_PAGE_KEY, next, 'Landing page settings');
     return next;
+  }
+
+  async getLandingAnalytics(): Promise<LandingAnalytics> {
+    const stored = await this.get<Partial<LandingAnalytics>>(LANDING_ANALYTICS_KEY);
+    const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.round(v)) : 0);
+    return {
+      views: num(stored?.views),
+      clicks: num(stored?.clicks),
+      signups: num(stored?.signups),
+    };
+  }
+
+  async trackLandingEvent(event: 'view' | 'click' | 'signup'): Promise<LandingAnalytics> {
+    const current = await this.getLandingAnalytics();
+    if (event === 'view') current.views += 1;
+    if (event === 'click') current.clicks += 1;
+    if (event === 'signup') current.signups += 1;
+    await this.set(LANDING_ANALYTICS_KEY, current, 'Landing page analytics');
+    return current;
   }
 
   async getFundingMethods(): Promise<FundingMethodsSettings> {
