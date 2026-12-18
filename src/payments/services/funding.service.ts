@@ -1093,6 +1093,33 @@ export class FundingService {
   }
 
   /**
+   * Customer check for their static reserved account. Reads the transfers on
+   * the account from Monnify and credits any paid transfer the webhook missed.
+   */
+  async requeryMonnifyAccountForCustomer(
+    userId: string,
+  ): Promise<{ summary: FundingUserRequerySummary; message: string }> {
+    const summary = await this.requeryMonnifyForUser(userId);
+    let message = 'No new transfer was found yet. Check again in a moment.';
+    if (summary.credited > 0) {
+      message =
+        summary.credited === 1
+          ? 'Monnify confirms your transfer. Your wallet was credited.'
+          : `Monnify confirms your transfers. ${summary.credited} payments were credited to your wallet.`;
+    } else if (summary.held > 0) {
+      message =
+        'Monnify confirms a transfer, but it is on hold for a manual check. Support has been alerted.';
+    } else if (summary.errors.length > 0) {
+      message = summary.errors[0] ?? message;
+    } else if (summary.stillPending > 0) {
+      message = 'Monnify shows your payment as still pending. Check again in a moment.';
+    } else if (summary.alreadyCredited > 0) {
+      message = 'This transfer was already added to your wallet.';
+    }
+    return { summary, message };
+  }
+
+  /**
    * Monnify payments a staff member may want to check: newest first, filtered
    * by status (OPEN = pending, processing or abandoned) and a text search.
    */

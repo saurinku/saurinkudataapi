@@ -97,6 +97,23 @@ export class FundingController {
   }
 
   /**
+   * Customer check for their static reserved account. Reads the transfers
+   * from Monnify and credits any paid transfer the webhook missed.
+   */
+  @Post('account/requery')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(AuthGuard('jwt'))
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Check my reserved account for missed Monnify transfers' })
+  async requeryAccount(@CurrentUser('id') userId: string) {
+    const { summary, message } = await this.fundingService.requeryMonnifyAccountForCustomer(
+      userId,
+    );
+    return { success: true, message, data: summary };
+  }
+
+  /**
    * Customer check for one of their own Monnify payments. Used after a
    * transfer to a one-time dynamic account, when the webhook has not arrived.
    * Monnify is asked for the real status and the wallet is credited if paid.
