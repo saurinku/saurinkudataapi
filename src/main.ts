@@ -90,7 +90,7 @@ async function bootstrap() {
   // rawBody is required for the Paystack webhook HMAC signature verification
   const app = await NestFactory.create(AppModule, { bufferLogs: true, rawBody: true });
   const configService = app.get(ConfigService);
-  const port = configService.get<number>('APP_PORT', 3000);
+  const port = parseInt(process.env['PORT'] || process.env['APP_PORT'] || '3000', 10);
   const appName = configService.get<string>('APP_NAME', 'SaurinkuData');
   const environment = configService.get<string>('NODE_ENV', 'development');
 
