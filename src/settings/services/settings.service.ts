@@ -108,6 +108,28 @@ export const DEFAULT_FUNDING_METHODS_SETTINGS: FundingMethodsSettings = {
 
 export const FUNDING_METHODS_KEY = 'funding_methods';
 
+export interface LandingPageSettings {
+  mobileAppDownloadUrl: string | null;
+  androidDownloadUrl: string | null;
+  iosDownloadUrl: string | null;
+  showMobileAppSection: boolean;
+  heroTitle: string | null;
+  heroSubtitle: string | null;
+  announcementText: string | null;
+}
+
+export const DEFAULT_LANDING_PAGE_SETTINGS: LandingPageSettings = {
+  mobileAppDownloadUrl: null,
+  androidDownloadUrl: null,
+  iosDownloadUrl: null,
+  showMobileAppSection: false,
+  heroTitle: null,
+  heroSubtitle: null,
+  announcementText: null,
+};
+
+export const LANDING_PAGE_KEY = 'landing_page';
+
 /**
  * Global key-value settings store. Cached in memory; admin updates
  * invalidate the cache so changes apply immediately on all instances
@@ -182,6 +204,51 @@ export class SettingsService {
       amountKobo: Number.isFinite(amount) && amount > 0 ? Math.round(amount) : 0,
     };
     await this.set(WALLET_FUNDING_FEE_KEY, next, 'Wallet funding platform fee');
+    return next;
+  }
+
+  async getLandingSettings(): Promise<LandingPageSettings> {
+    const stored = await this.get<Partial<LandingPageSettings>>(LANDING_PAGE_KEY);
+    const clean = (value: unknown): string | null => {
+      if (typeof value !== 'string') return null;
+      const trimmed = value.trim();
+      return trimmed ? trimmed : null;
+    };
+    return {
+      mobileAppDownloadUrl: clean(stored?.mobileAppDownloadUrl),
+      androidDownloadUrl: clean(stored?.androidDownloadUrl),
+      iosDownloadUrl: clean(stored?.iosDownloadUrl),
+      showMobileAppSection: stored?.showMobileAppSection === true,
+      heroTitle: clean(stored?.heroTitle),
+      heroSubtitle: clean(stored?.heroSubtitle),
+      announcementText: clean(stored?.announcementText),
+    };
+  }
+
+  async updateLandingSettings(
+    patch: Partial<LandingPageSettings>,
+  ): Promise<LandingPageSettings> {
+    const current = await this.getLandingSettings();
+    const clean = (value: unknown, fallback: string | null): string | null => {
+      if (value === undefined) return fallback;
+      if (value === null) return null;
+      if (typeof value !== 'string') return fallback;
+      const trimmed = value.trim();
+      return trimmed ? trimmed : null;
+    };
+    const next: LandingPageSettings = {
+      mobileAppDownloadUrl: clean(patch.mobileAppDownloadUrl, current.mobileAppDownloadUrl),
+      androidDownloadUrl: clean(patch.androidDownloadUrl, current.androidDownloadUrl),
+      iosDownloadUrl: clean(patch.iosDownloadUrl, current.iosDownloadUrl),
+      showMobileAppSection:
+        patch.showMobileAppSection !== undefined
+          ? patch.showMobileAppSection === true
+          : current.showMobileAppSection,
+      heroTitle: clean(patch.heroTitle, current.heroTitle),
+      heroSubtitle: clean(patch.heroSubtitle, current.heroSubtitle),
+      announcementText: clean(patch.announcementText, current.announcementText),
+    };
+    await this.set(LANDING_PAGE_KEY, next, 'Landing page settings');
     return next;
   }
 
