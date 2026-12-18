@@ -3,12 +3,13 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
+import { InjectDataSource, InjectRepository } from '@nestjs/typeorm';
 import { In, MoreThanOrEqual, Repository } from 'typeorm';
 import { randomBytes, randomInt, randomUUID } from 'crypto';
 import { LedgerEntryType, PaymentStatus, UserStatus } from '@vtu/types';
 import { Coupon, type CouponKind } from '../entities/coupon.entity';
 import { Payment } from '../entities/payment.entity';
+import { DataSource } from 'typeorm';
 import { WalletsService } from '../../wallets/services/wallets.service';
 import { NotificationsService } from '../../notifications/services/notifications.service';
 import { UsersService } from '../../users/services/users.service';
@@ -105,6 +106,8 @@ export class CouponsService {
     private readonly paymentRepo: Repository<Payment>,
     @InjectRepository(User)
     private readonly userRepo: Repository<User>,
+    @InjectDataSource()
+    private readonly dataSource: DataSource,
     private readonly walletsService: WalletsService,
     private readonly notificationsService: NotificationsService,
     private readonly usersService: UsersService,
@@ -150,18 +153,6 @@ export class CouponsService {
       throw new BadRequestException('Your account is not active. Contact support.');
     }
 
-    // Limit how many coupons one account can apply per day (UTC).
-    const startOfDay = new Date();
-    startOfDay.setUTCHours(0, 0, 0, 0);
-    const redeemedToday = await this.couponRepo.count({
-      where: { redeemedByUserId: userId, redeemedAt: MoreThanOrEqual(startOfDay) },
-    });
-    if (redeemedToday >= MAX_DAILY_REDEMPTIONS_PER_USER) {
-      throw new BadRequestException(
-        `You can apply up to ${MAX_DAILY_REDEMPTIONS_PER_USER} coupons per day. Try again tomorrow.`,
-      );
-    }
-
     const wallet = await this.walletsService.findByUserIdOrFail(userId);
     const tierLimit = getTierLimit(effectiveWalletTier(user));
     if (
@@ -175,17 +166,44 @@ export class CouponsService {
 
     const reference = `COUPON-${coupon.id}`;
     const now = new Date();
-    // Atomic guard: only the first redemption flips ACTIVE -> REDEEMED.
-    const claim = await this.couponRepo.update(
-      { id: coupon.id, status: 'ACTIVE' },
-      {
-        status: 'REDEEMED',
-        redeemedByUserId: userId,
-        redeemedAt: now,
-        redemptionReference: reference,
-      },
-    );
-    if (!claim.affected) {
+
+    // Serialize per user so the daily limit and the coupon claim are atomic.
+    const startOfDay = new Date();
+    startOfDay.setUTCHours(0, 0, 0, 0);
+    const queryRunner = this.dataSource.createQueryRunner();
+    await queryRunner.connect();
+    await queryRunner.startTransaction();
+    let claim: { affected?: number };
+    try {
+      await queryRunner.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+        `coupon-daily:${userId}`,
+      ]);
+      const couponRepo = queryRunner.manager.getRepository(Coupon);
+      const redeemedToday = await couponRepo.count({
+        where: { redeemedByUserId: userId, redeemedAt: MoreThanOrEqual(startOfDay) },
+      });
+      if (redeemedToday >= MAX_DAILY_REDEMPTIONS_PER_USER) {
+        throw new BadRequestException(
+          `You can apply up to ${MAX_DAILY_REDEMPTIONS_PER_USER} coupons per day. Try again tomorrow.`,
+        );
+      }
+      claim = await couponRepo.update(
+        { id: coupon.id, status: 'ACTIVE' },
+        {
+          status: 'REDEEMED',
+          redeemedByUserId: userId,
+          redeemedAt: now,
+          redemptionReference: reference,
+        },
+      );
+      await queryRunner.commitTransaction();
+    } catch (error) {
+      await queryRunner.rollbackTransaction();
+      throw error;
+    } finally {
+      await queryRunner.release();
+    }
+    if (!claim!.affected) {
       throw new BadRequestException('This coupon has already been used.');
     }
 
