@@ -12,6 +12,7 @@ const incrementalFiles = [
   '20261217_funding_methods_coupons.sql',
   '20261218_coupon_ledger_type.sql',
   '20261219_coupon_bulk_event.sql',
+  '20261219_pairgate_provider.sql',
 ];
 
 async function main() {

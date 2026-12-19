@@ -116,12 +116,17 @@ async function seed() {
     await queryRunner.query(
       `INSERT INTO providers (name, "code", status, "supportedServices", priority, "isDefault", "isActive", "createdAt", "updatedAt")
        VALUES ($1, $2, 'UP', $3, 5, true, true, NOW(), NOW()) ON CONFLICT ("code") DO NOTHING`,
-      ['VTPass', 'vtpass', ['AIRTIME', 'DATA', 'CABLE', 'ELECTRICITY', 'EDUCATION', 'INSURANCE']],
+      ['VTPass', 'vtpass', 'AIRTIME,DATA,CABLE,ELECTRICITY,EDUCATION,INSURANCE'],
     );
     await queryRunner.query(
       `INSERT INTO providers (name, "code", status, "supportedServices", priority, "isDefault", "isActive", "createdAt", "updatedAt")
        VALUES ($1, $2, 'UP', $3, 4, false, true, NOW(), NOW()) ON CONFLICT ("code") DO NOTHING`,
-      ['AlrahuzData', 'alrahuz', ['AIRTIME', 'DATA', 'CABLE', 'ELECTRICITY']],
+      ['AlrahuzData', 'alrahuz', 'AIRTIME,DATA,CABLE,ELECTRICITY'],
+    );
+    await queryRunner.query(
+      `INSERT INTO providers (name, "code", status, "supportedServices", priority, "isDefault", "isActive", "createdAt", "updatedAt")
+       VALUES ($1, $2, 'UP', $3, 3, false, true, NOW(), NOW()) ON CONFLICT ("code") DO NOTHING`,
+      ['Pairgate', 'pairgate', 'AIRTIME,DATA,CABLE,ELECTRICITY'],
     );
     console.log('Providers seeded');
 
