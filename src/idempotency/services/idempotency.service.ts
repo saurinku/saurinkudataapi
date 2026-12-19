@@ -40,7 +40,10 @@ export class IdempotencyService {
       expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
     });
     try {
-      return await this.idempotencyRepo.save(record);
+      await this.idempotencyRepo.save(record);
+      // A newly created record means this is a fresh request: return null so
+      // callers proceed with the purchase instead of treating it as a replay.
+      return null;
     } catch (error) {
       if (isUniqueViolation(error)) {
         throw new ConflictException('This request is already being processed. Please wait.');
