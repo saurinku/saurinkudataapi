@@ -97,7 +97,7 @@ async function bootstrap() {
   if (environment === 'production') {
     const problems = assertProductionConfig(configService);
     if (problems.length > 0) {
-      for (const problem of problems) logger.error(`Production config: ${problem}`);
+      for (const problem of problems) console.error(`Production config: ${problem}`);
       process.exit(1);
     }
   }
