@@ -58,17 +58,24 @@ export class InsuranceService {
       throw new ConflictException('This request is already being processed. Please wait.');
     }
 
-    // Verify transaction PIN before any money movement
-    await this.pinService.verifyPin(userId, dto.pin);
+    let option: any;
+    let user: any;
+    try {
+      // Verify transaction PIN before any money movement
+      await this.pinService.verifyPin(userId, dto.pin);
 
-    const option = await this.optionRepo.findOne({
-      where: { productCode: dto.productCode, variationCode: dto.variationCode, isActive: true },
-    });
-    if (!option) throw new BadRequestException('Invalid or inactive insurance option');
+      option = await this.optionRepo.findOne({
+        where: { productCode: dto.productCode, variationCode: dto.variationCode, isActive: true },
+      });
+      if (!option) throw new BadRequestException('Invalid or inactive insurance option');
 
-    await this.walletsService.ensureSufficientBalance(userId, option.sellingPrice);
+      await this.walletsService.ensureSufficientBalance(userId, option.sellingPrice);
 
-    const user = await this.usersService.findById(userId);
+      user = await this.usersService.findById(userId);
+    } catch (error) {
+      await this.idempotencyService.release(userId, idempotencyKey);
+      throw error;
+    }
 
     const wallet = await this.walletsService.findByUserIdOrFail(userId);
     const tx = await this.transactionsService.create({

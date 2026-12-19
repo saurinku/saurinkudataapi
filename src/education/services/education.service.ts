@@ -99,34 +99,42 @@ export class EducationService {
       throw new ConflictException('This request is already being processed. Please wait.');
     }
 
-    // Verify transaction PIN before any money movement
-    await this.pinService.verifyPin(userId, dto.pin);
+    let product: any;
+    let quote: any;
+    let quantity: number;
+    try {
+      // Verify transaction PIN before any money movement
+      await this.pinService.verifyPin(userId, dto.pin);
 
-    // Resolve the product against the serving aggregator's live catalogue —
-    // no DB product records are consulted.
-    const products = await this.resolveProducts();
-    const product = products.find(
-      (p) =>
-        p.productCode === dto.productCode &&
-        p.variationCode === dto.variationCode,
-    );
-    if (!product) throw new BadRequestException('This education product is not available from the active provider');
+      // Resolve the product against the serving aggregator's live catalogue —
+      // no DB product records are consulted.
+      const products = await this.resolveProducts();
+      product = products.find(
+        (p) =>
+          p.productCode === dto.productCode &&
+          p.variationCode === dto.variationCode,
+      );
+      if (!product) throw new BadRequestException('This education product is not available from the active provider');
 
-    const quantity = dto.quantity ?? 1;
-    // Price from the aggregator's cost, with the platform margin applied by the
-    // shared pricing policy; `totalAmount` is what is debited and refunded.
-    const quote = await this.pricing.quote({
-      serviceType: ServiceType.EDUCATION,
-      unitCostKobo: product.costPrice,
-      quantity,
-    });
-    this.pricing.assertQuotedPrice(
-      quote,
-      dto.expectedPrice,
-      `this education product (${quantity} × ${product.name})`,
-    );
+      quantity = dto.quantity ?? 1;
+      // Price from the aggregator's cost, with the platform margin applied by the
+      // shared pricing policy; `totalAmount` is what is debited and refunded.
+      quote = await this.pricing.quote({
+        serviceType: ServiceType.EDUCATION,
+        unitCostKobo: product.costPrice,
+        quantity,
+      });
+      this.pricing.assertQuotedPrice(
+        quote,
+        dto.expectedPrice,
+        `this education product (${quantity} × ${product.name})`,
+      );
 
-    await this.walletsService.ensureSufficientBalance(userId, quote.totalAmount);
+      await this.walletsService.ensureSufficientBalance(userId, quote.totalAmount);
+    } catch (error) {
+      await this.idempotencyService.release(userId, idempotencyKey);
+      throw error;
+    }
 
     const wallet = await this.walletsService.findByUserIdOrFail(userId);
     const tx = await this.transactionsService.create({

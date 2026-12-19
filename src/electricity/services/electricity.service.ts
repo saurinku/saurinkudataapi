@@ -137,34 +137,42 @@ export class ElectricityService {
       throw new ConflictException('This request is already being processed. Please wait.');
     }
 
-    // Verify transaction PIN before any money movement
-    await this.pinService.verifyPin(userId, dto.pin);
+    let quote: any;
+    let user: any;
+    let discoName: string;
+    try {
+      // Verify transaction PIN before any money movement
+      await this.pinService.verifyPin(userId, dto.pin);
 
-    // Validate the disco against the serving aggregator's catalogue — not the DB.
-    const validated = await this.getValidatedDisco(dto.providerCode);
-    const discoName = validated.providerName;
+      // Validate the disco against the serving aggregator's catalogue — not the DB.
+      const validated = await this.getValidatedDisco(dto.providerCode);
+      discoName = validated.providerName;
 
-    // Electricity purchases are amount-driven: the amount the user entered is the
-    // authoritative amount, validated against provider minimums by the adapter.
-    const purchaseAmountKobo = dto.amount;
+      // Electricity purchases are amount-driven: the amount the user entered is the
+      // authoritative amount, validated against provider minimums by the adapter.
+      const purchaseAmountKobo = dto.amount;
 
-    if (!Number.isFinite(purchaseAmountKobo) || purchaseAmountKobo <= 0) {
-      throw new BadRequestException('Invalid purchase amount');
+      if (!Number.isFinite(purchaseAmountKobo) || purchaseAmountKobo <= 0) {
+        throw new BadRequestException('Invalid purchase amount');
+      }
+
+      // The amount entered is the face value loaded on the meter; any platform
+      // fee is added on top and recorded on the transaction, never taken out of
+      // the customer's units.
+      quote = await this.pricing.quote({
+        serviceType: ServiceType.ELECTRICITY,
+        unitCostKobo: purchaseAmountKobo,
+      });
+
+      // Friendly pre-check: fail fast if the wallet can't cover the total charge
+      await this.walletsService.ensureSufficientBalance(userId, quote.totalAmount);
+
+      // Aggregators require a phone on every purchase — use the buyer's
+      user = await this.usersService.findById(userId);
+    } catch (error) {
+      await this.idempotencyService.release(userId, idempotencyKey);
+      throw error;
     }
-
-    // The amount entered is the face value loaded on the meter; any platform
-    // fee is added on top and recorded on the transaction, never taken out of
-    // the customer's units.
-    const quote = await this.pricing.quote({
-      serviceType: ServiceType.ELECTRICITY,
-      unitCostKobo: purchaseAmountKobo,
-    });
-
-    // Friendly pre-check: fail fast if the wallet can't cover the total charge
-    await this.walletsService.ensureSufficientBalance(userId, quote.totalAmount);
-
-    // Aggregators require a phone on every purchase — use the buyer's
-    const user = await this.usersService.findById(userId);
 
     const wallet = await this.walletsService.findByUserIdOrFail(userId);
     const tx = await this.transactionsService.create({
@@ -214,7 +222,7 @@ export class ElectricityService {
           providerCode: dto.providerCode,
           meterNumber: dto.meterNumber,
           meterType: dto.meterType as MeterType,
-          amount: purchaseAmountKobo,
+          amount: dto.amount,
           customerPhone: user?.phone,
         }),
       );

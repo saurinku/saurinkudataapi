@@ -99,43 +99,50 @@ export class DataService {
       throw new ConflictException('This request is already being processed. Please wait.');
     }
 
-    // Verify transaction PIN before any money movement
-    await this.pinService.verifyPin(userId, dto.pin);
+    let plan: any;
+    let quote: any;
+    try {
+      // Verify transaction PIN before any money movement
+      await this.pinService.verifyPin(userId, dto.pin);
 
-    // Validate the network against the aggregator that will actually fulfil the
-    // purchase — not the local DB catalogue.
-    const serving = await this.providerRouting.getServingProvider(ServiceType.DATA);
-    if (serving && typeof serving.adapter.getDataNetworks === 'function') {
-      const supported = await serving.adapter.getDataNetworks();
-      if (supported.length > 0 && !supported.some((n) => n.code === dto.networkCode)) {
-        throw new BadRequestException(
-          `The selected network is not supported for data purchase`,
-        );
+      // Validate the network against the aggregator that will actually fulfil the
+      // purchase — not the local DB catalogue.
+      const serving = await this.providerRouting.getServingProvider(ServiceType.DATA);
+      if (serving && typeof serving.adapter.getDataNetworks === 'function') {
+        const supported = await serving.adapter.getDataNetworks();
+        if (supported.length > 0 && !supported.some((n) => n.code === dto.networkCode)) {
+          throw new BadRequestException(
+            `The selected network is not supported for data purchase`,
+          );
+        }
       }
+
+      // Validate the chosen plan against the serving aggregator's live catalogue
+      // before any money movement — no DB plan records are consulted.
+      plan = await this.resolveDataPlan(dto.networkCode, dto.planId);
+      if (!plan) throw new BadRequestException('This data plan is not available from the active provider');
+
+      // The provider's catalogue price is the COST; the customer price comes from
+      // the same quote the plan list served, so the price shown is the price
+      // charged and the difference is the platform margin.
+      const costPriceKobo = Number(
+        plan['price'] ?? plan['sellingPrice'] ?? plan.price ?? plan.sellingPrice ?? 0,
+      );
+      if (!Number.isFinite(costPriceKobo) || costPriceKobo <= 0) {
+        throw new BadRequestException('This data plan has no valid price');
+      }
+      quote = await this.pricing.quote({
+        serviceType: ServiceType.DATA,
+        unitCostKobo: costPriceKobo,
+      });
+      this.pricing.assertQuotedPrice(quote, dto.expectedPrice, 'this data plan');
+
+      // Friendly pre-check: fail fast if the wallet can't cover the total charge
+      await this.walletsService.ensureSufficientBalance(userId, quote.totalAmount);
+    } catch (error) {
+      await this.idempotencyService.release(userId, idempotencyKey);
+      throw error;
     }
-
-    // Validate the chosen plan against the serving aggregator's live catalogue
-    // before any money movement — no DB plan records are consulted.
-    const plan = await this.resolveDataPlan(dto.networkCode, dto.planId);
-    if (!plan) throw new BadRequestException('This data plan is not available from the active provider');
-
-    // The provider's catalogue price is the COST; the customer price comes from
-    // the same quote the plan list served, so the price shown is the price
-    // charged and the difference is the platform margin.
-    const costPriceKobo = Number(
-      plan['price'] ?? plan['sellingPrice'] ?? plan.price ?? plan.sellingPrice ?? 0,
-    );
-    if (!Number.isFinite(costPriceKobo) || costPriceKobo <= 0) {
-      throw new BadRequestException('This data plan has no valid price');
-    }
-    const quote = await this.pricing.quote({
-      serviceType: ServiceType.DATA,
-      unitCostKobo: costPriceKobo,
-    });
-    this.pricing.assertQuotedPrice(quote, dto.expectedPrice, 'this data plan');
-
-    // Friendly pre-check: fail fast if the wallet can't cover the total charge
-    await this.walletsService.ensureSufficientBalance(userId, quote.totalAmount);
 
     const wallet = await this.walletsService.findByUserIdOrFail(userId);
     const tx = await this.transactionsService.create({

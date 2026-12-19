@@ -65,33 +65,39 @@ export class AirtimeService {
       throw new ConflictException('This request is already being processed. Please wait.');
     }
 
-    // Verify transaction PIN before any money movement
-    await this.pinService.verifyPin(userId, pin);
+    let quote: any;
+    try {
+      // Verify transaction PIN before any money movement
+      await this.pinService.verifyPin(userId, pin);
 
-    // The amount the user typed is the face value the provider is asked to
-    // deliver; any platform markup or service fee sits on top of it and is
-    // recorded on the transaction rather than silently shrinking the top-up.
-    const quote = await this.pricing.quote({
-      serviceType: ServiceType.AIRTIME,
-      unitCostKobo: dto.amount,
-    });
+      // The amount the user typed is the face value the provider is asked to
+      // deliver; any platform markup or service fee sits on top of it and is
+      // recorded on the transaction rather than silently shrinking the top-up.
+      quote = await this.pricing.quote({
+        serviceType: ServiceType.AIRTIME,
+        unitCostKobo: dto.amount,
+      });
 
-    // Friendly pre-check: fail fast if the wallet can't cover the total charge
-    await this.walletsService.ensureSufficientBalance(userId, quote.totalAmount);
+      // Friendly pre-check: fail fast if the wallet can't cover the total charge
+      await this.walletsService.ensureSufficientBalance(userId, quote.totalAmount);
 
-    // Validate the network against the aggregator that will actually fulfil the
-    // purchase — not the local DB catalogue.
-    const serving = await this.providerRouting.getServingProvider(ServiceType.AIRTIME);
-    if (serving && typeof serving.adapter.getAirtimeNetworks === 'function') {
-      const supported = await serving.adapter.getAirtimeNetworks();
-      if (
-        supported.length > 0 &&
-        !supported.some((n) => n.code === dto.networkCode)
-      ) {
-        throw new BadRequestException(
-          `The selected network is not supported for airtime purchase`,
-        );
+      // Validate the network against the aggregator that will actually fulfil the
+      // purchase — not the local DB catalogue.
+      const serving = await this.providerRouting.getServingProvider(ServiceType.AIRTIME);
+      if (serving && typeof serving.adapter.getAirtimeNetworks === 'function') {
+        const supported = await serving.adapter.getAirtimeNetworks();
+        if (
+          supported.length > 0 &&
+          !supported.some((n) => n.code === dto.networkCode)
+        ) {
+          throw new BadRequestException(
+            `The selected network is not supported for airtime purchase`,
+          );
+        }
       }
+    } catch (error) {
+      await this.idempotencyService.release(userId, idempotencyKey);
+      throw error;
     }
 
     // Provider is resolved inside executePurchase (routing + stats tracking)

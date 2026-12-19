@@ -119,44 +119,52 @@ export class CableService {
       throw new ConflictException('This request is already being processed. Please wait.');
     }
 
-    // Verify transaction PIN before any money movement
-    await this.pinService.verifyPin(userId, dto.pin);
+    let plan: any;
+    let quote: any;
+    let user: any;
+    try {
+      // Verify transaction PIN before any money movement
+      await this.pinService.verifyPin(userId, dto.pin);
 
-    // Validate the provider code against the serving aggregator's catalogue —
-    // not the local DB.
-    const serving = await this.providerRouting.getServingProvider(ServiceType.CABLE);
-    const catalogue = serving ? await serving.adapter.getCableProviders() : [];
-    const codeList = Array.isArray(catalogue) ? (catalogue as Array<Record<string, unknown>>) : [];
-    if (!serving) throw new BadRequestException('No active provider for cable subscriptions');
-    if (codeList.length > 0 && !codeList.some((p) => p['code'] === dto.providerCode)) {
-      throw new BadRequestException(
-        `The selected cable provider is not supported`,
+      // Validate the provider code against the serving aggregator's catalogue —
+      // not the local DB.
+      const serving = await this.providerRouting.getServingProvider(ServiceType.CABLE);
+      const catalogue = serving ? await serving.adapter.getCableProviders() : [];
+      const codeList = Array.isArray(catalogue) ? (catalogue as Array<Record<string, unknown>>) : [];
+      if (!serving) throw new BadRequestException('No active provider for cable subscriptions');
+      if (codeList.length > 0 && !codeList.some((p) => p['code'] === dto.providerCode)) {
+        throw new BadRequestException(
+          `The selected cable provider is not supported`,
+        );
+      }
+
+      // Resolve the plan against the provider's live catalogue — no DB fallback.
+      plan = await this.resolveCablePlan(dto.providerCode, dto.planId);
+      if (!plan) throw new BadRequestException('This cable plan is not available from the active provider');
+
+      const costPriceKobo = Number(
+        plan['sellingPrice'] ?? plan['price'] ?? plan.sellingPrice ?? plan.price ?? 0,
       );
+      if (!Number.isFinite(costPriceKobo) || costPriceKobo <= 0) {
+        throw new BadRequestException('This cable plan has no valid price');
+      }
+      // Provider catalogue price is cost; charge the same marked-up quote the
+      // plan list served and keep the margin on the transaction.
+      quote = await this.pricing.quote({
+        serviceType: ServiceType.CABLE,
+        unitCostKobo: costPriceKobo,
+      });
+      this.pricing.assertQuotedPrice(quote, dto.expectedPrice, 'this cable plan');
+
+      // Friendly pre-check: fail fast if the wallet can't cover the total charge
+      await this.walletsService.ensureSufficientBalance(userId, quote.totalAmount);
+
+      // Aggregators require a phone on every purchase — use the buyer's
+      user = await this.usersService.findById(userId);
+    } catch (error) {
+      await this.idempotencyService.release(userId, idempotencyKey);
+      throw error;
     }
-
-    // Resolve the plan against the provider's live catalogue — no DB fallback.
-    const plan = await this.resolveCablePlan(dto.providerCode, dto.planId);
-    if (!plan) throw new BadRequestException('This cable plan is not available from the active provider');
-
-    const costPriceKobo = Number(
-      plan['sellingPrice'] ?? plan['price'] ?? plan.sellingPrice ?? plan.price ?? 0,
-    );
-    if (!Number.isFinite(costPriceKobo) || costPriceKobo <= 0) {
-      throw new BadRequestException('This cable plan has no valid price');
-    }
-    // Provider catalogue price is cost; charge the same marked-up quote the
-    // plan list served and keep the margin on the transaction.
-    const quote = await this.pricing.quote({
-      serviceType: ServiceType.CABLE,
-      unitCostKobo: costPriceKobo,
-    });
-    this.pricing.assertQuotedPrice(quote, dto.expectedPrice, 'this cable plan');
-
-    // Friendly pre-check: fail fast if the wallet can't cover the total charge
-    await this.walletsService.ensureSufficientBalance(userId, quote.totalAmount);
-
-    // Aggregators require a phone on every purchase — use the buyer's
-    const user = await this.usersService.findById(userId);
 
     const wallet = await this.walletsService.findByUserIdOrFail(userId);
     const tx = await this.transactionsService.create({

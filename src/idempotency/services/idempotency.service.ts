@@ -52,6 +52,15 @@ export class IdempotencyService {
     }
   }
 
+  /**
+   * Release a PENDING idempotency record created for a request that failed
+   * before any transaction was created (e.g. wrong PIN, low balance, invalid
+   * plan). Removing it lets the client retry with the same idempotency key.
+   */
+  async release(userId: string, idempotencyKey: string): Promise<void> {
+    await this.idempotencyRepo.delete({ userId, idempotencyKey, status: 'PENDING' });
+  }
+
   async complete(
     userId: string,
     idempotencyKey: string,
