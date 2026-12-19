@@ -58,7 +58,7 @@ const MONNIFY_REQUERY_BATCH_SIZE = 50;
 const MONNIFY_PAID_STATUSES = ['PAID', 'SUCCESSFUL', 'SUCCESS'];
 const MONNIFY_FAILED_STATUSES = ['FAILED', 'EXPIRED', 'CANCELLED', 'REVERSED', 'ABANDONED'];
 
-export type FundingProviderName = 'monnify' | 'paystack' | 'simulated';
+export type FundingProviderName = 'monnify' | 'paystack' | 'simulated' | 'none';
 
 interface FundingConfig {
   provider: FundingProviderName;
@@ -235,7 +235,7 @@ export class FundingService {
         this.monnifyClient.isConfigured() &&
         stored.dynamicAccount,
       coupon: stored.coupon,
-      online: !this.isBankTransferProvider && stored.online,
+      online: this.provider === 'paystack' && stored.online,
     };
   }
 
@@ -303,7 +303,9 @@ export class FundingService {
       ? ['Add your identity details to create your bank transfer account.']
       : this.isSimulated
         ? ['Development mode is on. Use the button below to simulate a payment.']
-        : ['Use the button below to pay with card, transfer or USSD.'];
+        : this.provider === 'none'
+          ? ['Use a coupon code to fund your wallet.']
+          : ['Use the button below to pay with card, transfer or USSD.'];
 
     return {
       provider: this.provider,
@@ -469,6 +471,9 @@ export class FundingService {
 
   /** Create a pending Payment and return the hosted-checkout URL (or simulated flow). */
   async initialize(userId: string, amountKobo: number): Promise<InitResult> {
+    if (this.provider === 'none') {
+      throw new BadRequestException('Use a coupon code to fund your wallet.');
+    }
     if (this.isBankTransferProvider) {
       throw new BadRequestException(
         'Transfer money to your dedicated bank account to fund your wallet.',

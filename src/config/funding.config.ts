@@ -1,11 +1,12 @@
 import { registerAs } from '@nestjs/config';
 
-export type FundingProviderName = 'monnify' | 'paystack' | 'simulated';
+export type FundingProviderName = 'monnify' | 'paystack' | 'simulated' | 'none';
 
 const PROVIDERS: FundingProviderName[] = [
   'monnify',
   'paystack',
   'simulated',
+  'none',
 ];
 
 function normalizeProvider(value: string | undefined): FundingProviderName | null {
@@ -52,7 +53,9 @@ export default registerAs('funding', () => {
         ? 'monnify'
         : paystackConfigured
           ? 'paystack'
-          : 'simulated');
+          : environment === 'production'
+            ? 'none'
+            : 'simulated');
 
   // CBN wants identity details before a wallet receives money. Keep the check
   // on in production; development can opt in with FUNDING_REQUIRE_KYC=true.
