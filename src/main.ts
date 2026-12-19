@@ -67,8 +67,12 @@ function assertProductionConfig(configService: ConfigService): string[] {
   // test mode report success without real delivery.
   const vtpassEnv = env('VTPASS_ENV').toLowerCase();
   const vtpassLiveUrl = /^https:\/\//i.test(vtpassEnv) && !/sandbox/i.test(vtpassEnv);
-  if (vtpassEnv !== 'production' && !vtpassLiveUrl) {
-    problems.push('VTPASS_ENV must be production (or the live https URL) in production');
+  const pairgateLive =
+    !!env('PAIRGATE_API_KEY') && !/^true$/i.test(env('PAIRGATE_TEST_MODE'));
+  if (vtpassEnv !== 'production' && !vtpassLiveUrl && !pairgateLive) {
+    problems.push(
+      'Set VTPASS_ENV=production or a live PAIRGATE_API_KEY for bills in production',
+    );
   }
   if (/^true$/i.test(env('PAIRGATE_TEST_MODE'))) {
     problems.push('PAIRGATE_TEST_MODE must be false in production');
