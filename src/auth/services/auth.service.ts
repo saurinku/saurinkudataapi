@@ -507,6 +507,22 @@ export class AuthService implements OnModuleDestroy {
     const refreshTokenHash = await argon2.hash(refreshToken);
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + 7);
+
+    // Reuse the existing session for the same device instead of adding a new
+    // row every time the user signs in from that device.
+    if (userAgent) {
+      const existing = await this.sessionRepo.findOne({
+        where: { userId, userAgent, revokedAt: IsNull() },
+      });
+      if (existing && existing.expiresAt > new Date()) {
+        existing.refreshTokenHash = refreshTokenHash;
+        existing.expiresAt = expiresAt;
+        existing.ipAddress = ip || existing.ipAddress;
+        await this.sessionRepo.save(existing);
+        return;
+      }
+    }
+
     const session = this.sessionRepo.create({
       userId,
       refreshTokenHash,
