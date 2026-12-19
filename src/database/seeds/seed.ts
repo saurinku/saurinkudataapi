@@ -36,7 +36,8 @@ async function seed() {
     url:
       process.env['DATABASE_URL'] ||
       'postgresql://vtu_user:vtu_password@localhost:5432/vtu_platform',
-    entities: ['src/**/*.entity.ts'],
+    // This seed only runs raw SQL, so it does not need to load entities.
+    entities: [],
     synchronize: false,
   });
 
