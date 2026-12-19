@@ -197,14 +197,18 @@ export class AuthService implements OnModuleDestroy {
     return this.settle(record.userId);
   }
 
-  async refreshToken(refreshToken: string): Promise<TokenPair> {
+  async refreshToken(
+    refreshToken: string,
+    ip?: string,
+    userAgent?: string,
+  ): Promise<TokenPair> {
     try {
       const payload = this.jwtService.verify(refreshToken, {
         secret: this.configService.get<string>('JWT_REFRESH_SECRET', 'dev-refresh-secret'),
       });
       const sessions = await this.sessionRepo.find({
         where: { userId: payload.sub },
-        select: ['id', 'refreshTokenHash', 'expiresAt', 'revokedAt'],
+        select: ['id', 'refreshTokenHash', 'expiresAt', 'revokedAt', 'userAgent'],
       });
       let validSession: UserSession | null = null;
       for (const session of sessions) {
@@ -218,8 +222,6 @@ export class AuthService implements OnModuleDestroy {
         }
       }
       if (!validSession) throw new UnauthorizedException('Invalid refresh token');
-      validSession.revokedAt = new Date();
-      await this.sessionRepo.save(validSession);
       const user = await this.usersService.findById(payload.sub);
       if (!user || user.status !== UserStatus.ACTIVE)
         throw new UnauthorizedException('User not active');
@@ -228,7 +230,14 @@ export class AuthService implements OnModuleDestroy {
         throw new UnauthorizedException('Your credentials changed. Sign in again.');
       }
       const tokens = await this.generateTokens(user);
-      await this.createSession(user.id, tokens.refreshToken);
+      // Rotate the refresh token in place so the same session row (and device
+      // label) is reused instead of creating a new "Unknown device" row.
+      validSession.refreshTokenHash = await argon2.hash(tokens.refreshToken);
+      validSession.expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      if (ip) validSession.ipAddress = ip;
+      if (userAgent) validSession.userAgent = userAgent;
+      validSession.revokedAt = null;
+      await this.sessionRepo.save(validSession);
       return tokens;
     } catch {
       throw new UnauthorizedException('Invalid refresh token');

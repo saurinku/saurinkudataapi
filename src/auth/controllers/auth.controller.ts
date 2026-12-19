@@ -141,13 +141,26 @@ export class AuthController {
   @ApiOperation({ summary: 'Rotate refresh token' })
   async refresh(
     @Body('refreshToken') refreshToken: string | undefined,
-    @Request() req: { headers?: Record<string, string | string[] | undefined> },
+    @Request() req: { ip?: string; headers?: Record<string, string | string[] | undefined> },
     @Res({ passthrough: true }) res: Response,
   ) {
-    const header = req.headers?.['cookie'];
-    const cookieToken = readCookie(Array.isArray(header) ? header[0] : header, REFRESH_TOKEN_COOKIE);
+    const header = (name: string): string | undefined => {
+      const value = req.headers?.[name];
+      return Array.isArray(value) ? value[0] : value;
+    };
+    const cookieHeader = header('cookie');
+    const cookieToken = readCookie(
+      Array.isArray(cookieHeader) ? cookieHeader[0] : cookieHeader,
+      REFRESH_TOKEN_COOKIE,
+    );
     const token = cookieToken || (typeof refreshToken === 'string' ? refreshToken : '');
-    const tokens = await this.authService.refreshToken(token);
+    const userAgent = header('x-client-device') || header('user-agent');
+    const forwarded = header('x-forwarded-for')?.split(',')[0]?.trim();
+    const tokens = await this.authService.refreshToken(
+      token,
+      forwarded || req.ip,
+      userAgent,
+    );
     setAuthCookies(res, tokens, this.configService);
     return { success: true, data: { tokens } };
   }
