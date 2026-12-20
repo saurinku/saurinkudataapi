@@ -132,6 +132,14 @@ class BulkCreateCouponDto {
   @IsString()
   @MaxLength(12)
   prefix?: string;
+
+  /** Optional list of exact custom codes instead of generated codes. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(500)
+  @IsString({ each: true })
+  @MaxLength(24, { each: true })
+  codes?: string[];
 }
 
 @ApiTags('Admin')
@@ -226,6 +234,7 @@ export class AdminCouponsController {
       expiresAt,
       note: dto.note ?? null,
       prefix: dto.prefix ?? null,
+      codes: dto.codes ?? null,
     });
     return {
       success: true,

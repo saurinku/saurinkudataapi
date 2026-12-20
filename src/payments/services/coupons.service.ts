@@ -460,9 +460,13 @@ export class CouponsService {
       expiresAt?: Date | null;
       note?: string | null;
       prefix?: string | null;
+      codes?: string[] | null;
     },
   ): Promise<{ batchId: string; eventName: string; coupons: CouponAdminView[] }> {
-    const quantity = Math.trunc(input.quantity);
+    const customCodes = (input.codes ?? [])
+      .map((value) => value.trim().toUpperCase())
+      .filter(Boolean);
+    const quantity = customCodes.length || Math.trunc(input.quantity);
     if (!Number.isFinite(quantity) || quantity < 1 || quantity > MAX_BULK_QUANTITY) {
       throw new BadRequestException(`Quantity must be between 1 and ${MAX_BULK_QUANTITY}.`);
     }
@@ -473,11 +477,35 @@ export class CouponsService {
     if (eventName.length > 120) {
       throw new BadRequestException('Event name must be 120 characters or less.');
     }
-    const prefix = this.normalizePrefix(input.prefix);
+    let codes: string[];
+    if (customCodes.length) {
+      if (new Set(customCodes).size !== customCodes.length) {
+        throw new BadRequestException('Custom codes must not repeat.');
+      }
+      for (const code of customCodes) {
+        if (!/^[A-Z0-9_-]{8,24}$/.test(code)) {
+          throw new BadRequestException(
+            `Coupon code "${code}" must be 8 to 24 characters (letters, numbers, dash or underscore).`,
+          );
+        }
+      }
+      const existing = await this.couponRepo.find({
+        where: { code: In(customCodes) },
+        select: ['code'],
+      });
+      if (existing.length) {
+        throw new BadRequestException(
+          `These coupon codes already exist: ${existing.map((c) => c.code).join(', ')}.`,
+        );
+      }
+      codes = customCodes;
+    } else {
+      const prefix = this.normalizePrefix(input.prefix);
+      codes = await this.generateUniqueCodes(quantity, prefix);
+    }
     const amounts = this.resolveBulkAmounts(quantity, input);
     const resolved = await this.resolveActor(actor);
     const batchId = randomUUID();
-    const codes = await this.generateUniqueCodes(quantity, prefix);
 
     const entities = codes.map((code, index) =>
       this.couponRepo.create({
