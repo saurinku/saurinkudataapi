@@ -2,6 +2,7 @@ import {
   Injectable,
   UnauthorizedException,
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Logger,
   OnModuleDestroy,
@@ -91,7 +92,35 @@ export class AuthService implements OnModuleDestroy {
    * the user opens the link, which replaces admin approval.
    */
   async register(dto: RegisterDto): Promise<{ user: User; verification: VerificationDispatch }> {
-    const user = await this.usersService.create(dto);
+    let user: User;
+    try {
+      user = await this.usersService.create(dto);
+    } catch (error) {
+      if (error instanceof ConflictException && /email/i.test(error.message)) {
+        const existing = await this.usersService.findByEmail(dto.email);
+        // An unverified account is not a reason to block the person. Send a fresh
+        // link (rate-limited) and point them to the verify page instead.
+        if (
+          existing &&
+          !existing.emailVerified &&
+          existing.status === UserStatus.PENDING_VERIFICATION
+        ) {
+          let sent = false;
+          try {
+            sent = (await this.resendVerification(dto.email)).emailSent;
+          } catch {
+            // The per-account wait or the mailer can block the resend.
+          }
+          throw new ConflictException(
+            sent
+              ? 'This email has an account that is not verified yet. We sent you a new link. Open the link in your inbox to activate the account.'
+              : 'This email has an account that is not verified yet. Open the last link we sent you, or use the verify page to send a new link.',
+          );
+        }
+        throw new ConflictException('An account with this email already exists. Sign in instead.');
+      }
+      throw error;
+    }
     await this.walletsService.create(user.id);
 
     // No referral bonus here. It is paid only after the email is verified
@@ -106,19 +135,21 @@ export class AuthService implements OnModuleDestroy {
     userAgent?: string,
   ): Promise<{ user: User; tokens: TokenPair }> {
     const email = dto.email.trim().toLowerCase();
-    if (await this.isLoginLocked(email)) {
+    // Limit failed sign-ins by IP + account. A hard lock on the email alone
+    // lets anyone lock a user out on purpose from any address.
+    if (await this.isLoginLocked(email, ip)) {
       throw new UnauthorizedException(
         'Too many failed sign-in attempts. Try again in a few minutes.',
       );
     }
     const user = await this.usersService.findByEmail(email);
     if (!user) {
-      await this.recordFailedLogin(email);
+      await this.recordFailedLogin(email, ip);
       throw new UnauthorizedException('Invalid email or password');
     }
     const passwordValid = await argon2.verify(user.passwordHash, dto.password).catch(() => false);
     if (!passwordValid) {
-      await this.recordFailedLogin(email);
+      await this.recordFailedLogin(email, ip);
       throw new UnauthorizedException('Invalid email or password');
     }
     if (user.status === UserStatus.SUSPENDED)
@@ -127,10 +158,9 @@ export class AuthService implements OnModuleDestroy {
       throw new ForbiddenException(
         'Your account is not verified yet. Open the verification link we emailed you.',
       );
-    await this.clearFailedLogins(email);
+    await this.clearFailedLogins(email, ip);
     await this.usersService.updateLastLogin(user.id);
-    const tokens = await this.generateTokens(user);
-    await this.createSession(user.id, tokens.refreshToken, ip, userAgent);
+    const tokens = await this.createSession(user, ip, userAgent);
     return { user, tokens };
   }
 
@@ -149,7 +179,7 @@ export class AuthService implements OnModuleDestroy {
 
     const last = await this.latestVerification(user.id);
     if (last && Date.now() - last.createdAt.getTime() < RESEND_WAIT_MS) {
-      throw new BadRequestException('Please wait a minute before you ask for a new code.');
+      throw new BadRequestException('Please wait a minute before you ask for a new link.');
     }
 
     return this.issueVerification(user);
@@ -163,7 +193,7 @@ export class AuthService implements OnModuleDestroy {
     const record = await this.verificationRepo.findOne({ where: { id: tokenId } });
     if (!record) throw new BadRequestException('This verification link is not valid');
     if (record.expiresAt < new Date())
-      throw new BadRequestException('This link has expired. Send a new code and try again.');
+      throw new BadRequestException('This link has expired. Send a new link and try again.');
 
     const valid = await argon2.verify(record.emailTokenHash, secret).catch(() => false);
     if (!valid) throw new BadRequestException('This verification link is not valid');
@@ -207,7 +237,10 @@ export class AuthService implements OnModuleDestroy {
         secret: this.configService.get<string>('JWT_REFRESH_SECRET', 'dev-refresh-secret'),
       });
       const sessions = await this.sessionRepo.find({
-        where: { userId: payload.sub },
+        where:
+          typeof payload.sid === 'string' && payload.sid
+            ? { userId: payload.sub, id: payload.sid }
+            : { userId: payload.sub },
         select: ['id', 'refreshTokenHash', 'expiresAt', 'revokedAt', 'userAgent'],
       });
       let validSession: UserSession | null = null;
@@ -229,7 +262,7 @@ export class AuthService implements OnModuleDestroy {
       if ((payload.tv ?? 0) !== (user.tokenVersion ?? 0)) {
         throw new UnauthorizedException('Your credentials changed. Sign in again.');
       }
-      const tokens = await this.generateTokens(user);
+      const tokens = await this.generateTokens(user, validSession.id);
       // Rotate the refresh token in place so the same session row (and device
       // label) is reused instead of creating a new "Unknown device" row.
       validSession.refreshTokenHash = await argon2.hash(tokens.refreshToken);
@@ -244,7 +277,21 @@ export class AuthService implements OnModuleDestroy {
     }
   }
 
-  async logout(userId: string, refreshToken?: string): Promise<void> {
+  async logout(userId: string, refreshToken?: string, sessionId?: string): Promise<void> {
+    if (!userId) return;
+    // The access token carries the session id. Revoking that row stops the
+    // access token at once, so logout no longer leaves a 15-minute window.
+    if (sessionId) {
+      await this.sessionRepo
+        .createQueryBuilder()
+        .update(UserSession)
+        .set({ revokedAt: new Date() })
+        .where('id = :sessionId AND userId = :userId AND "revokedAt" IS NULL', {
+          sessionId,
+          userId,
+        })
+        .execute();
+    }
     if (refreshToken) {
       const sessions = await this.sessionRepo.find({
         where: { userId },
@@ -257,7 +304,10 @@ export class AuthService implements OnModuleDestroy {
           break;
         }
       }
-    } else {
+      return;
+    }
+    // Old mobile tokens have no session id. Fall back to ending every session.
+    if (!sessionId) {
       await this.sessionRepo
         .createQueryBuilder()
         .update(UserSession)
@@ -444,41 +494,46 @@ export class AuthService implements OnModuleDestroy {
     };
   }
 
-  private loginFailKey(email: string): string {
-    return `auth:login:fail:${email}`;
+  private ipScope(ip?: string): string {
+    return (ip || 'unknown').replace(/[^a-zA-Z0-9:._-]/g, '_');
   }
 
-  private loginLockKey(email: string): string {
-    return `auth:login:lock:${email}`;
+  private loginFailKey(email: string, ip?: string): string {
+    return `auth:login:fail:${this.ipScope(ip)}:${email}`;
   }
 
-  private async isLoginLocked(email: string): Promise<boolean> {
+  private loginLockKey(email: string, ip?: string): string {
+    return `auth:login:lock:${this.ipScope(ip)}:${email}`;
+  }
+
+  private async isLoginLocked(email: string, ip?: string): Promise<boolean> {
     try {
-      return (await this.redis.exists(this.loginLockKey(email))) === 1;
+      return (await this.redis.exists(this.loginLockKey(email, ip))) === 1;
     } catch {
       // Redis down: the per-IP rate limit still applies.
       return false;
     }
   }
 
-  private async recordFailedLogin(email: string): Promise<void> {
+  private async recordFailedLogin(email: string, ip?: string): Promise<void> {
     try {
-      const fails = await this.redis.incr(this.loginFailKey(email));
+      const failKey = this.loginFailKey(email, ip);
+      const fails = await this.redis.incr(failKey);
       if (fails === 1) {
-        await this.redis.expire(this.loginFailKey(email), LOGIN_FAIL_WINDOW_SECONDS);
+        await this.redis.expire(failKey, LOGIN_FAIL_WINDOW_SECONDS);
       }
       if (fails >= LOGIN_MAX_FAILURES) {
-        await this.redis.set(this.loginLockKey(email), '1', 'EX', LOGIN_LOCK_SECONDS);
-        await this.redis.del(this.loginFailKey(email));
+        await this.redis.set(this.loginLockKey(email, ip), '1', 'EX', LOGIN_LOCK_SECONDS);
+        await this.redis.del(failKey);
       }
     } catch {
       // Redis down: the per-IP rate limit still applies.
     }
   }
 
-  private async clearFailedLogins(email: string): Promise<void> {
+  private async clearFailedLogins(email: string, ip?: string): Promise<void> {
     try {
-      await this.redis.del(this.loginFailKey(email));
+      await this.redis.del(this.loginFailKey(email, ip));
     } catch {
       // Ignore Redis errors on a successful login.
     }
@@ -488,13 +543,14 @@ export class AuthService implements OnModuleDestroy {
     return this.configService.get<string>('FRONTEND_URL', 'http://localhost:3001').replace(/\/$/, '');
   }
 
-  private async generateTokens(user: User): Promise<TokenPair> {
+  private async generateTokens(user: User, sessionId?: string): Promise<TokenPair> {
     const payload = {
       sub: user.id,
       email: user.email,
       role: user.role,
       roles: rolesOf(user),
       tv: user.tokenVersion ?? 0,
+      ...(sessionId ? { sid: sessionId } : {}),
     };
     const accessToken = this.jwtService.sign(payload, {
       secret: this.configService.get<string>('JWT_ACCESS_SECRET', 'dev-access-secret'),
@@ -508,12 +564,10 @@ export class AuthService implements OnModuleDestroy {
   }
 
   private async createSession(
-    userId: string,
-    refreshToken: string,
+    user: User,
     ip?: string,
     userAgent?: string,
-  ): Promise<void> {
-    const refreshTokenHash = await argon2.hash(refreshToken);
+  ): Promise<TokenPair> {
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + 7);
 
@@ -521,24 +575,29 @@ export class AuthService implements OnModuleDestroy {
     // row every time the user signs in from that device.
     if (userAgent) {
       const existing = await this.sessionRepo.findOne({
-        where: { userId, userAgent, revokedAt: IsNull() },
+        where: { userId: user.id, userAgent, revokedAt: IsNull() },
       });
       if (existing && existing.expiresAt > new Date()) {
-        existing.refreshTokenHash = refreshTokenHash;
+        const tokens = await this.generateTokens(user, existing.id);
+        existing.refreshTokenHash = await argon2.hash(tokens.refreshToken);
         existing.expiresAt = expiresAt;
         existing.ipAddress = ip || existing.ipAddress;
         await this.sessionRepo.save(existing);
-        return;
+        return tokens;
       }
     }
 
+    const sessionId = crypto.randomUUID();
+    const tokens = await this.generateTokens(user, sessionId);
     const session = this.sessionRepo.create({
-      userId,
-      refreshTokenHash,
+      id: sessionId,
+      userId: user.id,
+      refreshTokenHash: await argon2.hash(tokens.refreshToken),
       ipAddress: ip || null,
       userAgent: userAgent || null,
       expiresAt,
     });
     await this.sessionRepo.save(session);
+    return tokens;
   }
 }

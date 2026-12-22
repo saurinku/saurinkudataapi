@@ -131,7 +131,7 @@ export class AuthController {
     const verification = await this.authService.resendVerification(dto.email);
     return {
       success: true,
-      message: 'If the account needs verification, a new code is on its way.',
+      message: 'If the account needs verification, a new link is on its way.',
       data: { verification },
     };
   }
@@ -169,7 +169,11 @@ export class AuthController {
   @UseGuards(AuthGuard('jwt'))
   @ApiOperation({ summary: 'Logout (revoke current session and clear login cookies)' })
   async logout(
-    @Request() req: { user?: { id?: string }; headers?: Record<string, string | string[] | undefined> },
+    @Request()
+    req: {
+      user?: { id?: string; sessionId?: string };
+      headers?: Record<string, string | string[] | undefined>;
+    },
     @Res({ passthrough: true }) res: Response,
   ) {
     const header = req.headers?.['cookie'];
@@ -177,7 +181,11 @@ export class AuthController {
       Array.isArray(header) ? header[0] : header,
       REFRESH_TOKEN_COOKIE,
     );
-    await this.authService.logout(req.user?.id ?? '', refreshToken ?? undefined);
+    await this.authService.logout(
+      req.user?.id ?? '',
+      refreshToken ?? undefined,
+      req.user?.sessionId,
+    );
     clearAuthCookies(res, this.configService);
     return { success: true };
   }
