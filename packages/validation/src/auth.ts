@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { passwordSchema } from './password';
 import { phoneNumberSchema } from './phone';
 
 export const registerSchema = z
@@ -14,7 +15,7 @@ export const registerSchema = z
       .regex(/^[a-z0-9_]+$/, 'Username can use letters, numbers and underscore only'),
     email: z.string().email().toLowerCase().trim(),
     phone: phoneNumberSchema,
-    password: z.string().min(8).max(128),
+    password: passwordSchema,
     referralCode: z.string().optional(),
   })
   .strict();
@@ -29,7 +30,7 @@ export const loginSchema = z
 export const changePasswordSchema = z
   .object({
     currentPassword: z.string().min(1),
-    newPassword: z.string().min(8).max(128),
+    newPassword: passwordSchema,
   })
   .strict();
 
@@ -42,7 +43,7 @@ export const forgotPasswordSchema = z
 export const resetPasswordSchema = z
   .object({
     token: z.string().min(1),
-    password: z.string().min(8).max(128),
+    password: passwordSchema,
   })
   .strict();
 
