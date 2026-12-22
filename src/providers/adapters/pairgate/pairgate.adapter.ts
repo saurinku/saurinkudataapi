@@ -179,47 +179,48 @@ export class PairgateAdapter implements BillPaymentProvider {
     return this.classify(json, clientReference);
   }
 
-  /** Map a Pairgate purchase (or transaction/status) response to our result. */
+  /** Map a Pairgate purchase response to our result. */
   private classify(json: PairgateResponse, fallbackReference: string): ProviderTransactionResult {
     const data = json.data ?? {};
     const providerReference = typeof data.reference_code === 'string' && data.reference_code
       ? data.reference_code
       : undefined;
     // `data.status` can be boolean (immediate outcome) or a status string.
-    const innerStatus = typeof data.status === 'string' ? data.status : undefined;
+    const innerStatus =
+      typeof data.status === 'string' ? data.status.trim().toLowerCase() : undefined;
     const description =
       data.message ?? (json.message as string) ?? 'No description from service';
 
-    // Pairgate accepts a purchase with `data.status: true` and a message such as
-    // "Data purchase successful & processing." — the delivery is still in
-    // flight and may end up failed on the aggregator. Only settle on success
-    // when the provider is not still working on it.
-    const stillProcessing = /processing|pending|queued|initiated/i.test(description);
+    const metadata = {
+      clientReference: fallbackReference,
+      ...(data as Record<string, unknown>),
+      ...(typeof data.balance_after === 'number' ? { balanceAfter: data.balance_after } : {}),
+    };
 
-    // Terminal success: outer success + inner true, or an explicit "successful".
-    const succeeded =
-      json.status === 'success' &&
-      !stillProcessing &&
-      (data.status === true || innerStatus === STATUS_SUCCESS);
-
-    if (succeeded) {
+    // Explicit rejection — safe to refund.
+    if (
+      json.status === 'failed' ||
+      json.status === 'error' ||
+      data.status === false ||
+      innerStatus === 'failed'
+    ) {
       return {
-        success: true,
+        success: false,
         providerReference,
-        message: description,
-        metadata: {
-          clientReference: fallbackReference,
-          ...(typeof data.balance_after === 'number' ? { balanceAfter: data.balance_after } : {}),
-          ...(data as Record<string, unknown>),
-        },
+        message: `Error ${json.code ?? ''}: ${description}`.trim(),
+        metadata,
       };
     }
 
-    // In-flight: "processing" / "pending" — reconciliation requeries these.
+    // Pairgate accepts a purchase with `data.status: true` and a message such as
+    // "Data purchase successful & processing." — the delivery is still in
+    // flight and may end up failed on the aggregator. Treat `processing` /
+    // `pending` (status string or message) as in-flight; reconciliation
+    // requeries these.
     const inFlight =
       innerStatus === STATUS_PROCESSING ||
       innerStatus === STATUS_PENDING ||
-      stillProcessing;
+      /processing|pending|queued|initiated/i.test(description);
     if (inFlight) {
       return {
         success: false,
@@ -230,13 +231,71 @@ export class PairgateAdapter implements BillPaymentProvider {
       };
     }
 
-    // Documented failure modes: failed purchases refund the wallet, so this is
-    // a definitive failure — safe to refund on our side.
+    // Terminal success: outer success + inner true, or an explicit "successful".
+    const succeeded =
+      json.status === 'success' &&
+      (data.status === true || innerStatus === STATUS_SUCCESS);
+    if (succeeded) {
+      return {
+        success: true,
+        providerReference,
+        message: description,
+        metadata,
+      };
+    }
+
+    // Unrecognised shape: do not guess and do not refund. Leave it for
+    // reconciliation to requery.
     return {
       success: false,
+      unknown: true,
       providerReference,
-      message: `Error ${json.code ?? ''}: ${description}`.trim(),
+      message: `Transaction state unclear: ${description}`,
       metadata: { clientReference: fallbackReference },
+    };
+  }
+
+  /**
+   * Map a /transaction/status response. Only the documented string status
+   * `successful` confirms delivery and only `failed` confirms failure. Pending,
+   * processing, boolean `true`, a missing status or any unknown string stay
+   * ambiguous so a sweep can neither mark an undelivered top-up successful nor
+   * refund one that may still deliver.
+   */
+  private classifyStatus(json: PairgateResponse, reference: string): ProviderTransactionResult {
+    const data = json.data ?? {};
+    const providerReference =
+      typeof data.reference_code === 'string' && data.reference_code ? data.reference_code : reference;
+    const status = typeof data.status === 'string' ? data.status.trim().toLowerCase() : '';
+    const description = data.message ?? (typeof json.message === 'string' ? json.message : undefined);
+    const metadata = {
+      ...(data as Record<string, unknown>),
+      reference,
+      providerStatus: status || null,
+    };
+
+    if (json.status === 'success' && status === STATUS_SUCCESS) {
+      return {
+        success: true,
+        providerReference,
+        message: description ?? 'Transaction successful',
+        metadata,
+      };
+    }
+    if (json.status === 'success' && status === 'failed') {
+      return {
+        success: false,
+        providerReference,
+        message: description ?? 'Provider confirmed transaction failed',
+        metadata,
+      };
+    }
+    return {
+      success: false,
+      unknown: true,
+      providerReference,
+      message: `Transaction not confirmed yet: ${status || 'status pending'}`,
+      metadata,
     };
   }
 
@@ -614,7 +673,7 @@ export class PairgateAdapter implements BillPaymentProvider {
         message: json.message ?? 'Provider transaction status unavailable',
       };
     }
-    return this.classify(json, providerReference);
+    return this.classifyStatus(json, providerReference);
   }
 
   // ─── Webhook signature (optional, consumer-side verification) ──

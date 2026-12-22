@@ -201,17 +201,26 @@ export class VTPassAdapter implements BillPaymentProvider {
     return { result: this.classify(json, requestId), raw: json };
   }
 
-  /** Map a VTPass /pay (or /requery) response onto our ProviderTransactionResult. */
+  /** Map a VTPass /pay response onto our ProviderTransactionResult. */
   private classify(json: VTPassResponse, requestId: string): ProviderTransactionResult {
     const code = json.code;
     const tx = json.content?.transactions;
-    const status = tx?.status;
+    const status = typeof tx?.status === 'string' ? tx.status.trim().toLowerCase() : undefined;
     const providerReference = tx?.transactionId != null ? String(tx.transactionId) : requestId;
     const description = json.response_description ?? 'No description from service';
 
+    // Some products (education PINs, insurance) return their value without a
+    // `transactions.status` block. Code 000 alone only says "processed" — it
+    // is success only with delivered/successful or with the goods in the body.
+    const hasDeliveredGoods =
+      Boolean(json.purchased_code) ||
+      Boolean(json.certUrl) ||
+      (Array.isArray(json.cards) && json.cards.length > 0);
     const succeeded =
       code === CODE_SUCCESS &&
-      (status === undefined || status === 'delivered');
+      (status === 'delivered' ||
+        status === 'successful' ||
+        (status === undefined && hasDeliveredGoods));
 
     if (succeeded) {
       return {
@@ -222,10 +231,17 @@ export class VTPassAdapter implements BillPaymentProvider {
       };
     }
 
-    // In-flight: 099, or 000 with pending/initiated status. Reconciliation
-    // will requery these by request_id.
-    const inFlight = code === CODE_PROCESSING || (code === CODE_SUCCESS && status === 'pending');
-    if (inFlight || code === CODE_BILLER_CONFIRMED) {
+    // In-flight: 099, 020, or a pending/initiated/processing inner status.
+    // 000 with no inner status and no goods is also still unknown.
+    const inFlight =
+      code === CODE_PROCESSING ||
+      code === CODE_BILLER_CONFIRMED ||
+      status === 'pending' ||
+      status === 'initiated' ||
+      status === 'processing' ||
+      ((status === 'delivered' || status === 'successful') && code !== CODE_SUCCESS) ||
+      (code === CODE_SUCCESS && status === undefined);
+    if (inFlight) {
       return {
         success: false,
         unknown: true,
@@ -241,6 +257,55 @@ export class VTPassAdapter implements BillPaymentProvider {
       providerReference,
       message: `Error ${code ?? 'unknown'}: ${description}`,
       metadata: { requestId },
+    };
+  }
+
+  /**
+   * Map a VTPass /requery response. Success needs an explicit
+   * `content.transactions.status: delivered` with code 000. A bare 000 (no
+   * inner transaction block) or any pending answer stays unknown, so the sweep
+   * never marks an undelivered top-up successful.
+   */
+  private classifyRequery(json: VTPassResponse, requestId: string): ProviderTransactionResult {
+    const code = json.code;
+    const tx = json.content?.transactions;
+    const status = typeof tx?.status === 'string' ? tx.status.trim().toLowerCase() : undefined;
+    const providerReference = tx?.transactionId != null ? String(tx.transactionId) : requestId;
+    const description = json.response_description ?? 'No description from service';
+    const metadata = { requestId };
+
+    if (code === CODE_SUCCESS && (status === 'delivered' || status === 'successful')) {
+      return {
+        success: true,
+        providerReference,
+        message: description,
+        metadata: this.extractMetadata(json),
+      };
+    }
+
+    // Definitive failure: documented failed / not-processed codes, or a failed
+    // inner status on code 000.
+    if (
+      code === '016' ||
+      code === '091' ||
+      ((status === 'failed' || status === 'reversed') && code === CODE_SUCCESS)
+    ) {
+      return {
+        success: false,
+        providerReference,
+        message: `Error ${code ?? 'unknown'}: ${description}`,
+        metadata,
+      };
+    }
+
+    // Everything else is still pending: 099, 020, 000 without an inner status,
+    // pending, initiated and any response VTPass did not document as final.
+    return {
+      success: false,
+      unknown: true,
+      providerReference,
+      message: `Transaction still pending: ${description}`,
+      metadata,
     };
   }
 
@@ -696,7 +761,6 @@ export class VTPassAdapter implements BillPaymentProvider {
       return { success: false, unknown: true, message: 'Could not reach service requery' };
     }
 
-    const classified = this.classify(json, providerReference);
-    return classified;
+    return this.classifyRequery(json, providerReference);
   }
 }

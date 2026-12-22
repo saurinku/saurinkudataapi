@@ -179,7 +179,23 @@ export class AlrahuzAdapter implements BillPaymentProvider {
 
   private static statusOf(json: AlrahuzEnvelope | null): unknown {
     if (!json) return undefined;
-    return json['Status'] ?? json['status'] ?? json['transaction_status'] ?? json['transactionStatus'];
+    const pick = (value: unknown): { found: boolean; status?: unknown } => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return { found: false };
+      const obj = value as AlrahuzEnvelope;
+      for (const key of ['Status', 'transaction_status', 'transactionStatus', 'status']) {
+        if (obj[key] !== undefined && obj[key] !== null && obj[key] !== '') {
+          return { found: true, status: obj[key] };
+        }
+      }
+      return { found: false };
+    };
+    // A nested transaction block is more specific than the API envelope, so it
+    // wins (e.g. `{ status: "success", data: { status: "pending" } }`).
+    const nested = pick(json['data']);
+    if (nested.found) return nested.status;
+    const nestedTx = pick(json['transaction']);
+    if (nestedTx.found) return nestedTx.status;
+    return pick(json).status;
   }
 
   private static referenceOf(json: AlrahuzEnvelope | null): string | undefined {
@@ -191,17 +207,24 @@ export class AlrahuzAdapter implements BillPaymentProvider {
 
   /**
    * Map an Alrahuz response onto our ProviderTransactionResult.
-   * - `Status: successful` (or a 2xx with an id and no error) → success
-   * - `pending` / `processing` → unknown (reconciliation requeries it)
-   * - everything else → definitive failure (safe to refund)
+   * - explicit `Status: successful|completed|delivered` → success
+   * - `pending` / `processing` / `initiated` → unknown (reconciliation requeries it)
+   * - explicit failure tokens (`failed`, `unsuccessful`, `rejected`, …) → failure
+   * - unrecognised answers → unknown (never guess success or refund)
+   *
+   * In `strict` mode (status requery) only an explicit transaction success word
+   * counts; a bare `status: "success"` envelope is not a delivery proof, and a
+   * 2xx with no status at all stays unknown.
    */
   private classify(
     json: AlrahuzEnvelope | null,
     httpStatus: number,
     servicePath: AlrahuzPath,
+    strict = false,
   ): ProviderTransactionResult {
     const providerId = AlrahuzAdapter.referenceOf(json);
     const providerReference = providerId ? `${servicePath}:${providerId}` : undefined;
+    const metadata = this.extractMetadata(json);
 
     // Server-side errors are ambiguous — the request may have been processed.
     if (httpStatus >= 500) {
@@ -210,6 +233,7 @@ export class AlrahuzAdapter implements BillPaymentProvider {
         unknown: true,
         providerReference,
         message: AlrahuzAdapter.errorMessage(json) ?? `Service returned HTTP ${httpStatus} — state unknown`,
+        metadata,
       };
     }
     const status = AlrahuzAdapter.statusOf(json);
@@ -217,51 +241,70 @@ export class AlrahuzAdapter implements BillPaymentProvider {
     const description =
       errorMessage ?? (typeof json?.['message'] === 'string' ? String(json['message']) : undefined);
 
-    const statusText = typeof status === 'string' ? status.toLowerCase() : '';
+    const statusText = typeof status === 'string' ? status.trim().toLowerCase() : '';
 
-    if (status === true || /success|completed|delivered/.test(statusText)) {
+    // Explicit failure first: "unsuccessful" must never match the success test.
+    if (
+      status === false ||
+      /^(fail|failed|failure|unsuccessful|decline|declined|reject|rejected|refund|refunded|invalid|cancelled|canceled|reversed)$/.test(statusText)
+    ) {
+      return {
+        success: false,
+        providerReference,
+        message: description ?? 'Provider rejected the transaction',
+        metadata,
+      };
+    }
+
+    const successPattern = strict
+      ? /^(successful|successfully|completed?|delivered)$/
+      : /^(success|successful|successfully|completed?|delivered)$/;
+    if (status === true || successPattern.test(statusText)) {
       return {
         success: true,
         providerReference,
         message: description ?? 'Transaction successful',
-        metadata: this.extractMetadata(json),
+        metadata,
       };
     }
 
-    if (/pending|processing|initiated/.test(statusText)) {
+    if (/pending|processing|initiated|awaiting|queued|in[\s_-]?progress|review/.test(statusText)) {
       return {
         success: false,
         unknown: true,
         providerReference,
         message: `Transaction still processing: ${description ?? statusText}`,
-        metadata: this.extractMetadata(json),
+        metadata,
       };
     }
 
-    if (status === false || /fail|declin|reject|refund|invalid/.test(statusText)) {
-      return {
-        success: false,
-        providerReference,
-        message: description ?? 'Provider rejected the transaction',
-        metadata: this.extractMetadata(json),
-      };
-    }
-
-    // No explicit status: trust a 2xx carrying a transaction id.
-    if (httpStatus >= 200 && httpStatus < 300 && providerId && !errorMessage) {
+    // Purchase response with no explicit status: trust a 2xx carrying an id,
+    // but never during a requery — there the outcome must be explicit.
+    if (!strict && httpStatus >= 200 && httpStatus < 300 && providerId && !errorMessage) {
       return {
         success: true,
         providerReference,
         message: 'Transaction submitted successfully',
-        metadata: this.extractMetadata(json),
+        metadata,
       };
     }
 
+    if (errorMessage && httpStatus >= 400 && httpStatus < 500) {
+      return {
+        success: false,
+        providerReference,
+        message: description ?? `Service rejected the request (HTTP ${httpStatus})`,
+        metadata,
+      };
+    }
+
+    // Anything else is ambiguous: defer to the next requery instead of guessing.
     return {
       success: false,
+      unknown: true,
       providerReference,
-      message: description ?? `Service returned HTTP ${httpStatus}`,
-      metadata: this.extractMetadata(json),
+      message: `Transaction state unclear: ${description ?? (statusText || `HTTP ${httpStatus}`)}`,
+      metadata,
     };
   }
 
@@ -612,7 +655,7 @@ export class AlrahuzAdapter implements BillPaymentProvider {
             AlrahuzAdapter.errorMessage(json) ?? `Service requery returned HTTP ${status}`,
         };
       }
-      if (ok && json) return this.classify(json, 200, path);
+      if (ok && json) return this.classify(json, 200, path, true);
     }
     return { success: false, unknown: true, message: 'Could not query service transaction status' };
   }
