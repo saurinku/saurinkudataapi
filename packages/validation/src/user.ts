@@ -1,18 +1,52 @@
 import { z } from 'zod';
+import { normalizePhoneNumber } from './phone';
 
-export const createBeneficiarySchema = z
-  .object({
-    type: z.enum(['AIRTIME', 'DATA', 'CABLE', 'ELECTRICITY']),
-    name: z.string().min(1).max(100).trim(),
-    identifier: z.string().min(1).max(50).trim(),
-    providerCode: z.string().min(1).max(20).optional(),
-    networkCode: z.string().min(1).max(10).optional(),
-  })
-  .strict();
+const beneficiaryFields = z.object({
+  type: z.enum(['AIRTIME', 'DATA', 'CABLE', 'ELECTRICITY']),
+  name: z.string().min(1).max(100).trim(),
+  identifier: z.string().min(1).max(50).trim(),
+  providerCode: z.string().min(1).max(20).optional(),
+  networkCode: z.string().min(1).max(10).optional(),
+});
 
-export const updateBeneficiarySchema = createBeneficiarySchema
+function isPhoneBeneficiary(type: string): boolean {
+  return type === 'AIRTIME' || type === 'DATA';
+}
+
+/** Airtime and data beneficiaries need a network and a valid Nigerian phone. */
+function checkPhoneBeneficiary(
+  value: { identifier?: string; networkCode?: string },
+  ctx: z.RefinementCtx,
+  requireNetwork: boolean,
+): void {
+  if (requireNetwork && !value.networkCode) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['networkCode'],
+      message: 'Please select a network',
+    });
+  }
+  if (value.identifier !== undefined && !/^\+234\d{10}$/.test(normalizePhoneNumber(value.identifier))) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['identifier'],
+      message: 'Enter a valid Nigerian phone number',
+    });
+  }
+}
+
+export const createBeneficiarySchema = beneficiaryFields
+  .strict()
+  .superRefine((value, ctx) => {
+    if (isPhoneBeneficiary(value.type)) checkPhoneBeneficiary(value, ctx, true);
+  });
+
+export const updateBeneficiarySchema = beneficiaryFields
   .partial()
-  .strict();
+  .strict()
+  .superRefine((value, ctx) => {
+    if (value.type && isPhoneBeneficiary(value.type)) checkPhoneBeneficiary(value, ctx, true);
+  });
 
 export type CreateBeneficiaryDto = z.infer<typeof createBeneficiarySchema>;
 export type UpdateBeneficiaryDto = z.infer<typeof updateBeneficiarySchema>;
