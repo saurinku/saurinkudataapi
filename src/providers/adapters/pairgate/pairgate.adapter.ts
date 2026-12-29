@@ -483,6 +483,8 @@ export class PairgateAdapter implements BillPaymentProvider {
         const id = String(mapped['id'] ?? '');
         if (!id || seen.has(id)) continue;
         seen.add(id);
+        // Keep the plan type so the UI can filter SME / Gifting / Corporate.
+        mapped['planType'] = planType;
         merged.push(mapped);
       }
     }

@@ -18,8 +18,28 @@ interface ProviderCataloguePlan {
   validity?: string;
   duration?: string;
   volume?: string;
+  planType?: string;
   providerPlanId?: string;
   [key: string]: unknown;
+}
+
+/** Read the data plan type (SME, Gifting, Corporate) from a plan name. */
+function detectPlanType(text: string): string {
+  const value = text.toLowerCase();
+  if (/\bsme\b/.test(value)) return 'SME';
+  if (/\bc\.?g\b|\bcorporate\s*gifting\b/.test(value)) return 'Corporate Gifting';
+  if (/\bgifting\b/.test(value)) return 'Gifting';
+  if (/\bcorporate\b/.test(value)) return 'Corporate';
+  return '';
+}
+
+/** Normalise a provider plan type label so the UI can group plans by it. */
+function normalisePlanType(raw: unknown, name: string): string {
+  const value = String(raw ?? '').trim();
+  if (!value) return detectPlanType(name);
+  const fromLabel = detectPlanType(value);
+  if (fromLabel) return fromLabel;
+  return value.length <= 4 ? value.toUpperCase() : value;
 }
 
 @Injectable()
@@ -80,6 +100,7 @@ export class DataService {
         sellingPrice,
         validity: String(p['validity'] ?? p.validity ?? ''),
         volume: String(p['volume'] ?? ''),
+        planType: normalisePlanType(p['planType'] ?? p['plan_type'], String(p['name'] ?? p.name ?? '')),
       });
     }
     return plans;

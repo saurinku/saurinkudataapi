@@ -644,6 +644,7 @@ export class AlrahuzAdapter implements BillPaymentProvider {
       price: priceKobo,
       sellingPrice: priceKobo,
       validity,
+      planType: planType || undefined,
       networkCode,
     };
   }
