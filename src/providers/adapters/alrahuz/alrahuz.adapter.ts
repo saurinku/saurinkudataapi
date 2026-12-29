@@ -130,13 +130,14 @@ export class AlrahuzAdapter implements BillPaymentProvider {
       query?: Record<string, string | number | undefined>;
       body?: Record<string, unknown>;
     } = {},
+    baseUrl: string = this.baseUrl,
   ): Promise<{ ok: boolean; status: number; json: AlrahuzEnvelope | null; networkError?: string }> {
     const qs = new URLSearchParams();
     for (const [key, value] of Object.entries(options.query ?? {})) {
       if (value !== undefined && value !== null && String(value) !== '') qs.append(key, String(value));
     }
     const query = qs.toString();
-    const url = `${this.baseUrl}${path}${query ? `?${query}` : ''}`;
+    const url = `${baseUrl}${path}${query ? `?${query}` : ''}`;
 
     try {
       const res = await fetch(url, {
@@ -432,12 +433,149 @@ export class AlrahuzAdapter implements BillPaymentProvider {
     return Object.keys(NETWORK_IDS).map((code) => ({ code, name: NETWORK_NAMES[code] ?? code }));
   }
 
+  /** The newer catalogue API lives on the www host; the legacy API works on both. */
+  private v1BaseUrl(): string {
+    try {
+      const url = new URL(this.baseUrl);
+      if (url.hostname === 'alrahuzdata.com.ng') url.hostname = 'www.alrahuzdata.com.ng';
+      return url.toString().replace(/\/+$/, '');
+    } catch {
+      return this.baseUrl;
+    }
+  }
+
+  /** Map a biller/plan label to our network code. */
+  private static networkCodeOf(text: string, id?: unknown): string | null {
+    const lower = text.toLowerCase();
+    if (/9mobile|etisalat|t2mobile/.test(lower)) return '9MOBILE';
+    if (/mtn/.test(lower)) return 'MTN';
+    if (/glo/.test(lower)) return 'GLO';
+    if (/airtel/.test(lower)) return 'AIRTEL';
+    const numericId = Number(id);
+    if (Number.isFinite(numericId)) {
+      for (const [code, value] of Object.entries(NETWORK_IDS)) {
+        if (value === numericId) return code;
+      }
+    }
+    return null;
+  }
+
+  /** Pull the label, validity and price out of one catalogue plan row. */
+  private static dataPlanFromRow(
+    row: Record<string, unknown>,
+    networkCode: string,
+  ): Record<string, unknown> | null {
+    const id = row['id'] ?? row['plan_id'] ?? row['planId'] ?? row['code'];
+    if (id === undefined || id === null || String(id).trim() === '') return null;
+
+    const baseName = String(row['name'] ?? row['plan'] ?? row['plan_name'] ?? row['title'] ?? '').trim();
+    const planType = String(row['plan_type'] ?? row['type'] ?? '').trim();
+    if (!baseName) return null;
+    const planName = planType && !baseName.toLowerCase().includes(planType.toLowerCase())
+      ? `${baseName} (${planType})`
+      : baseName;
+
+    const rawPrice = row['effective_amount'] ?? row['effective_total'] ?? row['amount'] ?? row['price'] ?? row['selling_price'];
+    const naira = Number(String(rawPrice ?? '').replace(/[^0-9.]/g, ''));
+    if (!Number.isFinite(naira) || naira <= 0) return null;
+    const priceKobo = Math.round(naira * 100);
+    if (priceKobo <= 0) return null;
+
+    const days = Number(row['validity_days'] ?? row['duration_days']);
+    let validity = String(row['validity'] ?? row['duration'] ?? row['month_validate'] ?? '').trim();
+    if (!validity && Number.isFinite(days) && days > 0) validity = `${days} days`;
+    if (!validity) {
+      const match = baseName.match(/(\d+)\s*(day|days|week|weeks|month|months)/i);
+      if (match) validity = match[0];
+    }
+
+    return {
+      id: String(id),
+      providerPlanId: String(id),
+      name: planName,
+      price: priceKobo,
+      sellingPrice: priceKobo,
+      validity,
+      networkCode,
+    };
+  }
+
   /**
-   * Alrahuz's API exposes no plan catalogue endpoint (plans are chosen by the
-   * numeric id shown in the dashboard), so there is nothing live to list here.
+   * Data plan catalogue from the Alrahuz v1 billers API. The legacy API docs
+   * have no plan list; this endpoint returns each data network with its plans.
+   * Any unexpected answer returns an empty list so a routed plan cannot be
+   * guessed or bought without a live catalogue entry.
    */
-  async getDataPlans(_networkCode: string): Promise<unknown[]> {
-    return [];
+  async getDataPlans(networkCode: string): Promise<unknown[]> {
+    const { ok, json, networkError } = await this.request(
+      'GET',
+      '/v1/billers/',
+      { query: { category: 'data' } },
+      this.v1BaseUrl(),
+    );
+    if (networkError || !ok || !json) return [];
+
+    const root = json as unknown;
+    let groups: unknown[] = [];
+    if (Array.isArray(root)) {
+      groups = root;
+    } else if (root && typeof root === 'object') {
+      const obj = root as Record<string, unknown>;
+      const data = obj['data'];
+      if (Array.isArray(data)) groups = data;
+      else if (Array.isArray(obj['billers'])) groups = obj['billers'];
+      else if (data && typeof data === 'object') {
+        const nested = data as Record<string, unknown>;
+        if (Array.isArray(nested['billers'])) groups = nested['billers'];
+        else if (Array.isArray(nested['data'])) groups = nested['data'];
+      }
+    }
+
+    const plans: Array<Record<string, unknown>> = [];
+    const addPlan = (row: unknown, groupCode: string | null) => {
+      if (!row || typeof row !== 'object' || Array.isArray(row)) return;
+      const planRow = row as Record<string, unknown>;
+      const text = [
+        planRow['network_name'],
+        planRow['network'],
+        planRow['biller_slug'],
+        planRow['slug'],
+      ]
+        .filter((v) => v !== undefined && v !== null)
+        .map(String)
+        .join(' ');
+      const code = groupCode ?? AlrahuzAdapter.networkCodeOf(text, planRow['network_id']);
+      if (!code || code !== networkCode) return;
+      const plan = AlrahuzAdapter.dataPlanFromRow(planRow, code);
+      if (plan) plans.push(plan);
+    };
+
+    for (const item of groups) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const biller = item as Record<string, unknown>;
+      const billerText = [biller['name'], biller['slug'], biller['network'], biller['network_name']]
+        .filter((v) => v !== undefined && v !== null)
+        .map(String)
+        .join(' ');
+      const code = AlrahuzAdapter.networkCodeOf(billerText, biller['id'] ?? biller['network_id']);
+      const rows = biller['plans'];
+      if (Array.isArray(rows)) {
+        for (const row of rows) addPlan(row, code);
+      } else {
+        // Some answers return flat plan rows with a network field instead of groups.
+        addPlan(biller, code);
+      }
+    }
+
+    const seen = new Set<string>();
+    const unique = plans.filter((plan) => {
+      const key = String(plan['id']);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    unique.sort((a, b) => Number(a['price']) - Number(b['price']) || String(a['name']).localeCompare(String(b['name'])));
+    return unique;
   }
 
   async purchaseData(request: DataPurchaseRequest): Promise<ProviderTransactionResult> {
