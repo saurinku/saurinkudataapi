@@ -34,11 +34,12 @@ import { BillPaymentProvider } from '../../interfaces/bill-payment-provider.inte
  * verify them against your own dashboard before routing live traffic.
  */
 
+// Alrahuz network IDs: 1 MTN, 2 GLO, 3 9MOBILE, 4 AIRTEL.
 const NETWORK_IDS: Record<string, number> = {
   MTN: 1,
   GLO: 2,
-  AIRTEL: 3,
-  '9MOBILE': 4,
+  '9MOBILE': 3,
+  AIRTEL: 4,
 };
 
 const CABLE_IDS: Record<string, number> = {
@@ -468,21 +469,31 @@ export class AlrahuzAdapter implements BillPaymentProvider {
     const id = row['id'] ?? row['plan_id'] ?? row['planId'] ?? row['code'];
     if (id === undefined || id === null || String(id).trim() === '') return null;
 
-    const baseName = String(row['name'] ?? row['plan'] ?? row['plan_name'] ?? row['title'] ?? '').trim();
+    const baseName = String(
+      row['name'] ??
+        row['plan'] ??
+        row['plan_name'] ??
+        row['title'] ??
+        row['size'] ??
+        row['plan_size'] ??
+        '',
+    ).trim();
     const planType = String(row['plan_type'] ?? row['type'] ?? '').trim();
     if (!baseName) return null;
     const planName = planType && !baseName.toLowerCase().includes(planType.toLowerCase())
       ? `${baseName} (${planType})`
       : baseName;
 
-    const rawPrice = row['effective_amount'] ?? row['effective_total'] ?? row['amount'] ?? row['price'] ?? row['selling_price'];
+    const rawPrice = row['effective_amount'] ?? row['effective_total'] ?? row['amount'] ?? row['price'] ?? row['selling_price'] ?? row['plan_amount'];
     const naira = Number(String(rawPrice ?? '').replace(/[^0-9.]/g, ''));
     if (!Number.isFinite(naira) || naira <= 0) return null;
     const priceKobo = Math.round(naira * 100);
     if (priceKobo <= 0) return null;
 
     const days = Number(row['validity_days'] ?? row['duration_days']);
-    let validity = String(row['validity'] ?? row['duration'] ?? row['month_validate'] ?? '').trim();
+    let validity = String(
+      row['validity'] ?? row['duration'] ?? row['month_validate'] ?? row['valid_until'] ?? '',
+    ).trim();
     if (!validity && Number.isFinite(days) && days > 0) validity = `${days} days`;
     if (!validity) {
       const match = baseName.match(/(\d+)\s*(day|days|week|weeks|month|months)/i);
@@ -515,22 +526,26 @@ export class AlrahuzAdapter implements BillPaymentProvider {
     );
     if (networkError || !ok || !json) return [];
 
-    const root = json as unknown;
-    let groups: unknown[] = [];
-    if (Array.isArray(root)) {
-      groups = root;
-    } else if (root && typeof root === 'object') {
+    const rowsFrom = (root: unknown): unknown[] => {
+      if (Array.isArray(root)) return root;
+      if (!root || typeof root !== 'object') return [];
       const obj = root as Record<string, unknown>;
-      const data = obj['data'];
-      if (Array.isArray(data)) groups = data;
-      else if (Array.isArray(obj['billers'])) groups = obj['billers'];
-      else if (data && typeof data === 'object') {
-        const nested = data as Record<string, unknown>;
-        if (Array.isArray(nested['billers'])) groups = nested['billers'];
-        else if (Array.isArray(nested['data'])) groups = nested['data'];
+      for (const key of ['data', 'billers', 'products', 'plans', 'results']) {
+        const value = obj[key];
+        if (Array.isArray(value)) return value;
       }
-    }
+      const data = obj['data'];
+      if (data && typeof data === 'object') {
+        const nested = data as Record<string, unknown>;
+        for (const key of ['billers', 'products', 'plans', 'results', 'data']) {
+          const value = nested[key];
+          if (Array.isArray(value)) return value;
+        }
+      }
+      return [];
+    };
 
+    const groups = rowsFrom(json);
     const plans: Array<Record<string, unknown>> = [];
     const addPlan = (row: unknown, groupCode: string | null) => {
       if (!row || typeof row !== 'object' || Array.isArray(row)) return;
@@ -558,11 +573,27 @@ export class AlrahuzAdapter implements BillPaymentProvider {
         .map(String)
         .join(' ');
       const code = AlrahuzAdapter.networkCodeOf(billerText, biller['id'] ?? biller['network_id']);
-      const rows = biller['plans'];
+      const rows = biller['plans'] ?? biller['products'];
       if (Array.isArray(rows)) {
         for (const row of rows) addPlan(row, code);
+        continue;
+      }
+      if (code !== networkCode) continue;
+
+      // Some answers list only the billers (networks). Load that biller's products.
+      const slug = String(biller['slug'] ?? biller['biller_slug'] ?? '').trim();
+      if (slug) {
+        const products = await this.request(
+          'GET',
+          `/v1/billers/${encodeURIComponent(slug)}/products/`,
+          {},
+          this.v1BaseUrl(),
+        );
+        if (products.ok && products.json) {
+          for (const row of rowsFrom(products.json)) addPlan(row, code);
+        }
       } else {
-        // Some answers return flat plan rows with a network field instead of groups.
+        // Flat plan rows that carry their own network field.
         addPlan(biller, code);
       }
     }
