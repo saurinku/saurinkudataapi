@@ -56,11 +56,6 @@ class UpdatePricingDto {
   @IsObject()
   services?: Record<string, PricingRuleDto>;
 
-  /** Per-network airtime provider discount in percent, e.g. { "MTN": 2 }. */
-  @IsOptional()
-  @IsObject()
-  airtimeDiscounts?: Record<string, number>;
-
   /** Per-service visibility, e.g. { "CABLE": false } hides Cable TV. */
   @IsOptional()
   @IsObject()

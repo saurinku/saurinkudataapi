@@ -26,9 +26,6 @@ export type PricedService = (typeof PRICED_SERVICES)[number];
 /** Every service a customer can buy (insurance is priced from its own DB options). */
 export const ALL_SERVICES = [...PRICED_SERVICES, ServiceType.INSURANCE] as const;
 
-/** Networks that carry an airtime provider discount. */
-export const AIRTIME_NETWORKS = ['MTN', 'GLO', 'AIRTEL', '9MOBILE'] as const;
-
 const SERVICE_LABELS: Record<string, string> = {
   AIRTIME: 'Airtime',
   DATA: 'Data',
@@ -57,12 +54,6 @@ export interface PricingSettings {
   enabled: boolean;
   default: ServicePricingRule;
   services: Partial<Record<ServiceType, ServicePricingRule>>;
-  /**
-   * Per-network discount the airtime provider gives off face value, in percent.
-   * E.g. 2 means ₦100 airtime costs the platform ₦98. The airtime markup is
-   * then applied to that provider cost, so margin = customer price - cost.
-   */
-  airtimeDiscounts: Record<string, number>;
   /** Per-service visibility for customers. true = shown, false = hidden. */
   visible: Record<string, boolean>;
 }
@@ -77,8 +68,6 @@ export interface PricingSettingsPatch {
   enabled?: boolean;
   default?: PricingRulePatch;
   services?: Record<string, PricingRulePatch>;
-  /** Per-network airtime provider discount in percent, e.g. { MTN: 2 }. */
-  airtimeDiscounts?: Record<string, number>;
   /** Per-service visibility, e.g. { CABLE: false } hides Cable TV. */
   visible?: Record<string, boolean>;
 }
@@ -125,7 +114,6 @@ const MAX_FEE_KOBO = 1_000_000; // ₦10,000
 /** A negative fee is a rebate: -50_000 takes ₦500 off the purchase. */
 const MIN_FEE_KOBO = -1_000_000; // -₦10,000
 const MAX_ROUNDING_KOBO = 100_000; // ₦1,000
-const MAX_AIRTIME_DISCOUNT_PERCENT = 100;
 
 export const DEFAULT_PRICING_SETTINGS: PricingSettings = {
   enabled: true,
@@ -136,8 +124,6 @@ export const DEFAULT_PRICING_SETTINGS: PricingSettings = {
     [ServiceType.CABLE]: { markupPercent: 3, feeKobo: 0, roundUpKobo: 100 },
     [ServiceType.EDUCATION]: { markupPercent: 5, feeKobo: 0, roundUpKobo: 100 },
   },
-  // Airtime costs face value until an admin enters the provider discount.
-  airtimeDiscounts: { MTN: 0, GLO: 0, AIRTEL: 0, '9MOBILE': 0 },
   // Every service is shown to customers until an admin hides it.
   visible: Object.fromEntries(ALL_SERVICES.map((service) => [service, true])),
 };
@@ -163,19 +149,6 @@ export class PricingService {
     for (const service of ALL_SERVICES) {
       visible[service] = storedVisible[service] !== false;
     }
-    const storedDiscounts = (stored?.airtimeDiscounts ?? {}) as Record<string, unknown>;
-    const airtimeDiscounts: Record<string, number> = { ...DEFAULT_PRICING_SETTINGS.airtimeDiscounts };
-    for (const network of AIRTIME_NETWORKS) {
-      const value = storedDiscounts[network];
-      if (
-        typeof value === 'number' &&
-        Number.isFinite(value) &&
-        value >= 0 &&
-        value <= MAX_AIRTIME_DISCOUNT_PERCENT
-      ) {
-        airtimeDiscounts[network] = value;
-      }
-    }
     const settings: PricingSettings = {
       enabled:
         typeof stored?.enabled === 'boolean'
@@ -183,7 +156,6 @@ export class PricingService {
           : DEFAULT_PRICING_SETTINGS.enabled,
       default: normalizeRule(storedDefault, DEFAULT_PRICING_SETTINGS.default),
       services: { ...DEFAULT_PRICING_SETTINGS.services },
-      airtimeDiscounts,
       visible,
     };
     for (const [service, rule] of Object.entries(stored?.services ?? {})) {
@@ -233,28 +205,8 @@ export class PricingService {
         ...this.assertRulePatch(patch.default, 'default'),
       },
       services: { ...current.services },
-      airtimeDiscounts: { ...current.airtimeDiscounts },
       visible,
     };
-    for (const [network, discount] of Object.entries(patch.airtimeDiscounts ?? {})) {
-      const code = network.toUpperCase();
-      if (!(AIRTIME_NETWORKS as readonly string[]).includes(code)) {
-        throw new BadRequestException(
-          `Unknown airtime network "${network}". Expected one of: ${AIRTIME_NETWORKS.join(', ')}`,
-        );
-      }
-      if (
-        typeof discount !== 'number' ||
-        !Number.isFinite(discount) ||
-        discount < 0 ||
-        discount > MAX_AIRTIME_DISCOUNT_PERCENT
-      ) {
-        throw new BadRequestException(
-          `airtimeDiscounts.${code} must be a number between 0 and ${MAX_AIRTIME_DISCOUNT_PERCENT}`,
-        );
-      }
-      next.airtimeDiscounts[code] = discount;
-    }
     for (const [service, rulePatch] of Object.entries(patch.services ?? {})) {
       if (!isPricedService(service)) {
         throw new BadRequestException(
@@ -310,8 +262,6 @@ export class PricingService {
     serviceType: ServiceType;
     unitCostKobo: number;
     quantity?: number;
-    /** Airtime network code; the provider discount is applied to get cost. */
-    networkCode?: string;
   }): Promise<PriceQuote> {
     const settings = await this.getSettings();
     if (settings.visible[params.serviceType] === false) {
@@ -320,14 +270,7 @@ export class PricingService {
       );
     }
     const rule = this.getRule(settings, params.serviceType);
-    const faceValue = toKobo(params.unitCostKobo, 'Provider cost');
-    const unitCostPrice =
-      params.serviceType === ServiceType.AIRTIME && settings.enabled && params.networkCode
-        ? airtimeProviderCost(
-            faceValue,
-            settings.airtimeDiscounts[params.networkCode.toUpperCase()] ?? 0,
-          )
-        : faceValue;
+    const unitCostPrice = toKobo(params.unitCostKobo, 'Provider cost');
     const quantity = params.quantity ?? 1;
     if (!Number.isInteger(quantity) || quantity <= 0 || quantity > 1000) {
       throw new BadRequestException(
@@ -472,17 +415,6 @@ function toKobo(value: unknown, label: string): number {
     throw new BadRequestException(`${label} is too large`);
   }
   return kobo;
-}
-
-/**
- * What the airtime provider charges the platform for a face value, in kobo.
- * With a 2% provider discount, ₦100 airtime costs ₦98. A zero discount keeps
- * the face value as the cost.
- */
-export function airtimeProviderCost(faceValueKobo: number, discountPercent: number): number {
-  if (!Number.isFinite(discountPercent) || discountPercent <= 0) return faceValueKobo;
-  const cost = Math.round(faceValueKobo * (1 - discountPercent / 100));
-  return Math.max(1, cost);
 }
 
 /**
