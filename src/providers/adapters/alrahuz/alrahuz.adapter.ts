@@ -115,6 +115,7 @@ export class AlrahuzAdapter implements BillPaymentProvider {
   private readonly apiKey: string;
   private cableDirectory: Map<string, AlrahuzDirectoryEntry> | null = null;
   private discoDirectory: Map<string, AlrahuzDirectoryEntry> | null = null;
+  private classicDataplansCache: { data: Record<string, unknown>; fetchedAt: number } | null = null;
 
   constructor(options: AlrahuzAdapterOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
@@ -655,6 +656,70 @@ export class AlrahuzAdapter implements BillPaymentProvider {
    * Any unexpected answer returns an empty list so a routed plan cannot be
    * guessed or bought without a live catalogue entry.
    */
+  /**
+   * The v1 billers catalogue omits 9mobile (and sometimes other networks),
+   * but the classic profile endpoint exposes a full `Dataplans` map keyed by
+   * `<NETWORK>_PLAN` with SME / Gifting / Corporate Gifting lists. Fetch and
+   * cache that map so networks missing from v1 still get a plan list.
+   */
+  private async fetchClassicDataplans(): Promise<Record<string, unknown> | null> {
+    const now = Date.now();
+    if (this.classicDataplansCache && now - this.classicDataplansCache.fetchedAt < 5 * 60 * 1000) {
+      return this.classicDataplansCache.data;
+    }
+    const { ok, json } = await this.request('GET', '/user/');
+    if (!ok || !json) return null;
+    const dataplans = json['Dataplans'];
+    if (!dataplans || typeof dataplans !== 'object' || Array.isArray(dataplans)) return null;
+    this.classicDataplansCache = { data: dataplans as Record<string, unknown>, fetchedAt: now };
+    return dataplans as Record<string, unknown>;
+  }
+
+  /** Map a classic Dataplans entry for one network into our plan shape. */
+  private static classicPlansFromDataplans(
+    dataplans: Record<string, unknown>,
+    networkCode: string,
+  ): Array<Record<string, unknown>> {
+    const bucket = dataplans[`${networkCode}_PLAN`];
+    if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) return [];
+    const categories = bucket as Record<string, unknown>;
+    const plans: Array<Record<string, unknown>> = [];
+    for (const [category, rows] of Object.entries(categories)) {
+      if (category.toUpperCase() === 'ALL') continue;
+      if (!Array.isArray(rows)) continue;
+      for (const row of rows) {
+        if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+        const r = row as Record<string, unknown>;
+        const id = r['id'] ?? r['dataplan_id'];
+        if (id === undefined || id === null || String(id).trim() === '') continue;
+        const baseName = String(r['plan'] ?? r['name'] ?? '').trim();
+        const planType = String(r['plan_type'] ?? r['type'] ?? '').trim();
+        if (!baseName) continue;
+        const planName =
+          planType && !baseName.toLowerCase().includes(planType.toLowerCase())
+            ? `${baseName} (${planType})`
+            : baseName;
+        const rawPrice = r['plan_amount'] ?? r['amount'] ?? r['price'];
+        const naira = Number(String(rawPrice ?? '').replace(/[^0-9.]/g, ''));
+        if (!Number.isFinite(naira) || naira <= 0) continue;
+        const priceKobo = Math.round(naira * 100);
+        if (priceKobo <= 0) continue;
+        const validity = String(r['month_validate'] ?? r['validity'] ?? r['duration'] ?? '').trim();
+        plans.push({
+          id: String(id),
+          providerPlanId: String(id),
+          name: planName,
+          price: priceKobo,
+          sellingPrice: priceKobo,
+          validity,
+          planType: planType || undefined,
+          networkCode,
+        });
+      }
+    }
+    return plans;
+  }
+
   async getDataPlans(networkCode: string): Promise<unknown[]> {
     const { ok, json, networkError } = await this.request(
       'GET',
@@ -733,6 +798,15 @@ export class AlrahuzAdapter implements BillPaymentProvider {
       } else {
         // Flat plan rows that carry their own network field.
         addPlan(biller, code);
+      }
+    }
+
+    // The v1 billers catalogue omits some networks (notably 9mobile). Fall back
+    // to the classic profile's Dataplans map so those networks still list plans.
+    if (plans.length === 0) {
+      const classic = await this.fetchClassicDataplans();
+      if (classic) {
+        plans.push(...AlrahuzAdapter.classicPlansFromDataplans(classic, networkCode));
       }
     }
 
