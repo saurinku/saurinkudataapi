@@ -806,12 +806,16 @@ export class AlrahuzAdapter implements BillPaymentProvider {
     // whole networks (e.g. 9mobile). The classic profile's Dataplans map
     // carries the full set, so merge it in; the dedup below drops overlaps.
     const classic = await this.fetchClassicDataplans();
-    if (classic) {
-      plans.push(...AlrahuzAdapter.classicPlansFromDataplans(classic, networkCode));
-    }
+    const classicPlans = classic
+      ? AlrahuzAdapter.classicPlansFromDataplans(classic, networkCode)
+      : [];
+    // Prefer the classic catalogue (which carries Corporate Gifting and other
+    // types v1 omits) over v1 overlaps, so a shared id never drops a classic
+    // plan such as a Corporate Gifting bundle.
+    const merged = [...classicPlans, ...plans];
 
     const seen = new Set<string>();
-    const unique = plans.filter((plan) => {
+    const unique = merged.filter((plan) => {
       const key = String(plan['id']);
       if (seen.has(key)) return false;
       seen.add(key);
