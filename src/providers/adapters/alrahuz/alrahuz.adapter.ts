@@ -801,13 +801,13 @@ export class AlrahuzAdapter implements BillPaymentProvider {
       }
     }
 
-    // The v1 billers catalogue omits some networks (notably 9mobile). Fall back
-    // to the classic profile's Dataplans map so those networks still list plans.
-    if (plans.length === 0) {
-      const classic = await this.fetchClassicDataplans();
-      if (classic) {
-        plans.push(...AlrahuzAdapter.classicPlansFromDataplans(classic, networkCode));
-      }
+    // The v1 billers catalogue omits some plan types for networks that do have
+    // a v1 group (e.g. MTN has no "Corporate Gifting" group in v1) and omits
+    // whole networks (e.g. 9mobile). The classic profile's Dataplans map
+    // carries the full set, so merge it in; the dedup below drops overlaps.
+    const classic = await this.fetchClassicDataplans();
+    if (classic) {
+      plans.push(...AlrahuzAdapter.classicPlansFromDataplans(classic, networkCode));
     }
 
     const seen = new Set<string>();
