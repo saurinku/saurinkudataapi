@@ -15,7 +15,7 @@ import { BillPaymentProvider } from '../../interfaces/bill-payment-provider.inte
  * API reference: https://documenter.getpostman.com/view/18957639/2s9YR6buRK
  * - Auth: `Authorization: Token <API_KEY>` on every request.
  * - Base: https://alrahuzdata.com.ng/api
- * - User detail / wallet float: GET /user/
+ * - Wallet float: GET /v1/wallet-balance/ (classic fallback: GET /user/)
  * - Airtime (POST): /topup/  { network, amount, mobile_number, Ported_number, airtime_type: "VTU" }
  *   Query: GET /topup/<id>/
  * - Data (POST): /data/     { network, mobile_number, plan, Ported_number }
@@ -969,8 +969,23 @@ export class AlrahuzAdapter implements BillPaymentProvider {
   // ─── Wallet float ──────────────────────────────────────────────
 
   async getProviderBalance(): Promise<{ balance: number; currency: string } | null> {
+    // v1 wallet-balance is the current read-only endpoint: { balance,
+    // pending_balance, savings_balance, bonus_balance, currency }.
+    const v1 = await this.request('GET', '/v1/wallet-balance/', {}, this.v1BaseUrl());
+    const v1Parsed = v1.ok && v1.json ? AlrahuzAdapter.balanceFrom(v1.json) : null;
+    if (v1Parsed) return v1Parsed;
+
+    // Classic profile fallback: GET /user/ also includes the balance.
     const { ok, json } = await this.request('GET', '/user/');
     if (!ok || !json) return null;
+    return AlrahuzAdapter.balanceFrom(json);
+  }
+
+  /** Read the spendable balance and currency from an Alrahuz balance answer. */
+  private static balanceFrom(json: AlrahuzEnvelope): { balance: number; currency: string } | null {
+    const currency = typeof json['currency'] === 'string' && json['currency'].trim()
+      ? json['currency'].trim()
+      : 'NGN';
     const candidates = [
       json['balance'],
       json['wallet_balance'],
@@ -979,8 +994,9 @@ export class AlrahuzAdapter implements BillPaymentProvider {
       (json['data'] as Record<string, unknown> | undefined)?.['balance'],
     ];
     for (const candidate of candidates) {
+      if (candidate === undefined || candidate === null || candidate === '') continue;
       const balance = Number(candidate);
-      if (Number.isFinite(balance)) return { balance, currency: 'NGN' };
+      if (Number.isFinite(balance)) return { balance, currency };
     }
     return null;
   }
