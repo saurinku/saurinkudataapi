@@ -73,9 +73,13 @@ export class AirtimeService {
       // The amount the user typed is the face value the provider is asked to
       // deliver; any platform markup or service fee sits on top of it and is
       // recorded on the transaction rather than silently shrinking the top-up.
+      // The typed amount is the face value delivered to the user. The provider
+      // discount for that network gives the platform cost, and the markup rule
+      // is applied on that cost to get what the user pays.
       quote = await this.pricing.quote({
         serviceType: ServiceType.AIRTIME,
         unitCostKobo: dto.amount,
+        networkCode: dto.networkCode,
       });
 
       // Friendly pre-check: fail fast if the wallet can't cover the total charge

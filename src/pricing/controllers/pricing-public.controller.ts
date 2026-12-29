@@ -1,6 +1,7 @@
 import { Controller, Get } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
+  AIRTIME_NETWORKS,
   PricingService,
   type ServicePricingRule,
 } from '../services/pricing.service';
@@ -40,6 +41,12 @@ export class PricingPublicController {
         : { markupPercent: 0, feeKobo: 0, roundUpKobo: rule.roundUpKobo };
       fees[service] = rules[service].feeKobo;
     }
-    return { success: true, data: { fees, rules, services: settings.visible } };
+    // Per-network airtime provider discount: the airtime page uses it to show
+    // the provider cost and the marked-up amount to pay.
+    const airtimeDiscounts: Record<string, number> = {};
+    for (const network of AIRTIME_NETWORKS) {
+      airtimeDiscounts[network] = settings.enabled ? (settings.airtimeDiscounts[network] ?? 0) : 0;
+    }
+    return { success: true, data: { fees, rules, airtimeDiscounts, services: settings.visible } };
   }
 }
