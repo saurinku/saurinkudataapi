@@ -49,6 +49,8 @@ export interface TransactionReference {
 export interface ProviderTransactionResult {
   success: boolean;
   providerReference?: string;
+  /** Aggregator code that handled the request, e.g. "alrahuz". */
+  providerCode?: string;
   message?: string;
   metadata?: Record<string, unknown>;
   unknown?: boolean; // Ambiguous outcome — requires reconciliation

@@ -6,6 +6,7 @@ import { TransactionsService } from '../../transactions/services/transactions.se
 import { RefundsService, RefundOutcome } from '../../wallets/services/refunds.service';
 import { ProviderRoutingService } from '../../providers/services/provider-routing.service';
 import { AdminAlertsService } from '../../notifications/services/admin-alerts.service';
+import { BillPaymentProvider } from '../../providers/interfaces/bill-payment-provider.interface';
 import { ServiceType, TransactionStatus } from '@vtu/types';
 
 const MAX_UNRESOLVED_AGE_HOURS = 24;
@@ -96,22 +97,19 @@ export class ReconciliationService {
       throw new Error(`Transaction ${tx.internalReference} is not in a reconcilable state (${tx.status})`);
     }
 
-    // STALE pending transactions (created > 24h ago, never reached the provider)
-    // are almost certainly dead — confirm nothing happened, then refund.
     const ageHours = (Date.now() - tx.createdAt.getTime()) / (1000 * 60 * 60);
-    if (
-      (tx.status === TransactionStatus.PENDING || tx.status === TransactionStatus.PROCESSING) &&
-      ageHours > MAX_UNRESOLVED_AGE_HOURS
-    ) {
-      return this.finalizeAsFailed(tx, 'Auto-refund: transaction unresolved for over 24 hours');
-    }
-
-    const provider = await this.providerRouting.getProviderForService(tx.serviceType);
     const providerRef = tx.providerReference;
 
+    // No provider reference — the request likely never reached the provider.
+    // Refund stale transactions; leave newer ones for a later sweep.
     if (!providerRef) {
-      // No provider reference — the request likely never reached the provider.
-      // If it is old enough, treat as failed; otherwise leave for a later sweep.
+      if (
+        (tx.status === TransactionStatus.PENDING ||
+          tx.status === TransactionStatus.PROCESSING) &&
+        ageHours > MAX_UNRESOLVED_AGE_HOURS
+      ) {
+        return this.finalizeAsFailed(tx, 'Auto-refund: transaction unresolved for over 24 hours');
+      }
       if (ageHours > 1) {
         return this.finalizeAsFailed(tx, 'No provider reference after 1 hour — treating as failed');
       }
@@ -119,7 +117,10 @@ export class ReconciliationService {
       return 'still-unresolved';
     }
 
-    // Query the provider for the real status
+    // Query the aggregator that handled this purchase for the real status.
+    // Use the recorded provider, not the currently routed one: routing may have
+    // changed since the purchase (for example from Pairgate to AlrahuzData).
+    const provider = await this.resolveProvider(tx);
     let providerResult;
     try {
       providerResult = await provider.queryTransaction(providerRef);
@@ -133,6 +134,8 @@ export class ReconciliationService {
       await this.transactionsService.updateStatus(tx.id, TransactionStatus.SUCCESS, {
         providerReference: providerResult.providerReference,
         responsePayload: providerResult as unknown as Record<string, unknown>,
+        // Keep details the provider returned now (electricity token, units, PIN).
+        metadata: providerResult.metadata,
       });
       await this.record(tx, 'SUCCESS', 'CONFIRMED_SUCCESS', { providerResult });
       return 'confirmed';
@@ -145,6 +148,29 @@ export class ReconciliationService {
     // Provider still ambiguous — defer to the next sweep
     await this.record(tx, 'UNKNOWN', 'DEFERRED', { providerResult });
     return 'still-unresolved';
+  }
+
+  /** Adapter that handled this transaction, for requery. */
+  private async resolveProvider(tx: {
+    serviceType: ServiceType;
+    providerId: string | null;
+    providerReference: string | null;
+    responsePayload: Record<string, unknown> | null;
+  }): Promise<BillPaymentProvider> {
+    const payload = tx.responsePayload;
+    const recorded =
+      (typeof payload?.['providerCode'] === 'string' ? (payload['providerCode'] as string) : null) ??
+      tx.providerId;
+    if (recorded) {
+      const adapter = this.providerRouting.getAdapter(recorded);
+      if (adapter) return adapter;
+    }
+    // AlrahuzData references carry the service path, e.g. "topup:123".
+    if (/^(data|topup|billpayment|cablesub):/i.test(tx.providerReference ?? '')) {
+      const adapter = this.providerRouting.getAdapter('alrahuz');
+      if (adapter) return adapter;
+    }
+    return this.providerRouting.getProviderForService(tx.serviceType);
   }
 
   private async finalizeAsFailed(tx: { id: string; userId: string; internalReference: string; amount: number; totalAmount: number; serviceType: ServiceType; status: TransactionStatus; providerReference: string | null }, reason: string): Promise<string> {

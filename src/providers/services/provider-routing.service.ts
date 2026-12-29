@@ -344,7 +344,9 @@ export class ProviderRoutingService {
     try {
       const result = await op(adapter);
       await this.recordOutcome(code, this.outcomeFromResult(result));
-      return result;
+      // Keep the aggregator code with the result so reconciliation requeries
+      // the provider that handled the purchase, even after routing changes.
+      return code ? { ...result, providerCode: code } : result;
     } catch (error) {
       // The call itself blew up (network/timeout) — count it against the
       // aggregator's reliability and rethrow so the service marks UNKNOWN.

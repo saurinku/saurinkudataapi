@@ -1017,7 +1017,7 @@ export class AlrahuzAdapter implements BillPaymentProvider {
     for (const path of Array.from(new Set(paths))) {
       const { ok, status, json, networkError } = await this.request(
         'GET',
-        `/${path}/${encodeURIComponent(id)}`,
+        `/${path}/${encodeURIComponent(id)}/`,
       );
       // A transport/auth/server error says nothing about the transaction —
       // leave it UNKNOWN so reconciliation retries instead of refunding.
