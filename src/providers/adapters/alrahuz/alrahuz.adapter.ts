@@ -688,10 +688,13 @@ export class AlrahuzAdapter implements BillPaymentProvider {
   }
 
   async verifyCableCustomer(request: CustomerVerificationRequest): Promise<unknown> {
-    const cablename = CABLE_IDS[request.providerCode];
-    if (!cablename) {
+    const cableId = CABLE_IDS[request.providerCode];
+    if (!cableId) {
       return this.verificationEnvelope(false, undefined, undefined, `Cable provider ${request.providerCode} is not supported`);
     }
+    // The validation route takes the provider name (DSTV, GOTV, STARTIMES),
+    // not the numeric cable ID used by the purchase route.
+    const cablename = (CABLE_NAMES[request.providerCode] ?? request.providerCode).toUpperCase();
 
     const { json, networkError } = await this.request('GET', '/validateiuc/', {
       query: { smart_card_number: request.identifier, cablename },
@@ -736,16 +739,19 @@ export class AlrahuzAdapter implements BillPaymentProvider {
   async verifyElectricityMeter(
     request: CustomerVerificationRequest & { meterType?: MeterType },
   ): Promise<unknown> {
-    const disconame = DISCO_IDS[request.providerCode];
-    if (!disconame) {
+    const discoId = DISCO_IDS[request.providerCode];
+    if (!discoId) {
       return this.verificationEnvelope(false, undefined, undefined, `Disco ${request.providerCode} is not supported`);
     }
+    // The validation route takes the company name and text meter type.
+    const disconame = DISCO_NAMES[request.providerCode] ?? request.providerCode;
+    const mtype = (request.meterType ?? MeterType.PREPAID) === MeterType.POSTPAID ? 'Postpaid' : 'Prepaid';
 
     const { json, networkError } = await this.request('GET', '/validatemeter/', {
       query: {
         meternumber: request.identifier,
         disconame,
-        mtype: (request.meterType ?? MeterType.PREPAID) === MeterType.POSTPAID ? 2 : 1,
+        mtype,
       },
     });
     if (networkError) return this.verificationEnvelope(false, undefined, undefined, networkError);
@@ -762,13 +768,17 @@ export class AlrahuzAdapter implements BillPaymentProvider {
     if (request.amount / 100 < 1000) {
       return { success: false, message: 'Service requires a minimum electricity purchase of ₦1,000' };
     }
+    if (!request.customerPhone) {
+      return { success: false, message: 'Customer phone number is required for electricity purchase' };
+    }
 
     const { ok, status, json, networkError } = await this.request('POST', '/billpayment/', {
       body: {
         disco_name: disco,
         amount: AlrahuzAdapter.toNaira(request.amount),
         meter_number: request.meterNumber,
-        MeterType: request.meterType === MeterType.POSTPAID ? 2 : 1,
+        MeterType: request.meterType === MeterType.POSTPAID ? 'Postpaid' : 'Prepaid',
+        Customer_Phone: this.toLocalPhone(request.customerPhone),
       },
     });
     if (networkError) return { success: false, unknown: true, message: networkError };
