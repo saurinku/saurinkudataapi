@@ -108,6 +108,13 @@ export class AdminOpsController {
   // NOTE: static routes must be declared before parameterized ones —
   // otherwise POST /providers/routing matches providers/:id and gets
   // validated against UpdateProviderDto.
+  @Get('providers/balances')
+  @ApiOperation({ summary: 'Live aggregator wallet balance (admin)' })
+  async getProviderBalances() {
+    const data = await this.opsService.getProviderBalances();
+    return { success: true, data };
+  }
+
   @Get('providers/routing')
   @ApiOperation({ summary: 'Get per-service aggregator routing + selectable aggregators (admin)' })
   async getRouting() {

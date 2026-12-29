@@ -8,6 +8,16 @@ import {
   AggregatorRoutingSettings,
   ROUTABLE_SERVICES,
 } from '../../providers/services/provider-routing.service';
+import { BillPaymentProvider } from '../../providers/interfaces/bill-payment-provider.interface';
+
+export interface ProviderBalanceRow {
+  code: string;
+  name: string;
+  configured: boolean;
+  balance: number | null;
+  currency: string | null;
+  error: string | null;
+}
 
 /**
  * Admin provider & product management (spec §35, §36).
@@ -43,6 +53,41 @@ export class AdminOpsService {
       lastHealthCheckAt: p.lastHealthCheckAt,
       createdAt: p.createdAt,
     }));
+  }
+
+  /**
+   * Live wallet float for each aggregator that supports a balance check.
+   * Read-only calls to the provider APIs; nothing is stored.
+   */
+  async getProviderBalances(): Promise<ProviderBalanceRow[]> {
+    const targets = [
+      { code: 'pairgate', name: 'Pairgate' },
+      { code: 'alrahuz', name: 'AlrahuzData' },
+    ];
+    return Promise.all(
+      targets.map(async ({ code, name }): Promise<ProviderBalanceRow> => {
+        const adapter = this.providerRouting.getAdapter(code);
+        if (!adapter) {
+          return { code, name, configured: false, balance: null, currency: null, error: 'Provider is not registered in the app.' };
+        }
+        const configurable = adapter as BillPaymentProvider & { isConfigured?: () => boolean };
+        if (typeof configurable.isConfigured === 'function' && !configurable.isConfigured()) {
+          return { code, name, configured: false, balance: null, currency: null, error: 'API credentials are not set on the server.' };
+        }
+        if (typeof adapter.getProviderBalance !== 'function') {
+          return { code, name, configured: true, balance: null, currency: null, error: 'Balance check is not supported for this provider.' };
+        }
+        try {
+          const result = await adapter.getProviderBalance();
+          if (!result) {
+            return { code, name, configured: true, balance: null, currency: null, error: 'Could not get the balance. Check the API key or the provider dashboard.' };
+          }
+          return { code, name, configured: true, balance: result.balance, currency: result.currency, error: null };
+        } catch {
+          return { code, name, configured: true, balance: null, currency: null, error: 'Could not reach the provider.' };
+        }
+      }),
+    );
   }
 
   async updateProvider(
