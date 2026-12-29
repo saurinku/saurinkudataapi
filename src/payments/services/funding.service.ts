@@ -712,6 +712,9 @@ export class FundingService {
     email: string,
   ): Promise<string> {
     const secretKey = this.configService.get<string>('PAYSTACK_SECRET_KEY')!;
+    const frontendUrl = (
+      this.configService.get<string>('FRONTEND_URL') || 'http://localhost:3001'
+    ).replace(/\/$/, '');
     let res: Response;
     try {
       res = await fetch('https://api.paystack.co/transaction/initialize', {
@@ -725,6 +728,7 @@ export class FundingService {
           amount: amountKobo,
           reference: payment.reference,
           currency: 'NGN',
+          callback_url: `${frontendUrl}/wallet`,
           metadata: { reference: payment.reference, userId: payment.userId },
         }),
       });
