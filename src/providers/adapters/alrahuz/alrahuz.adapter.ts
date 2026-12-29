@@ -17,13 +17,15 @@ import { BillPaymentProvider } from '../../interfaces/bill-payment-provider.inte
  * - Base: https://alrahuzdata.com.ng/api
  * - User detail / wallet float: GET /user/
  * - Airtime (POST): /topup/  { network, amount, mobile_number, Ported_number, airtime_type: "VTU" }
+ *   Query: GET /topup/<id>/
  * - Data (POST): /data/     { network, mobile_number, plan, Ported_number }
- * - Electricity (POST): /billpayment/ { disco_name, amount, meter_number, MeterType } (1 prepaid, 2 postpaid)
+ *   Query: GET /data/<id>/
+ * - Electricity (POST): /billpayment/ { disco_name, amount, meter_number, MeterType: "Prepaid"|"Postpaid", Customer_Phone }
  *   Query: GET /billpayment/<id>/
  * - Cable (POST): /cablesub/ { cablename, cableplan, smart_card_number }
- *   Query: GET /cablesub/<id>/ · Bouquet catalogue: GET /cable/
- * - Validate meter: GET /validatemeter?meternumber=&disconame=&mtype=  → { invalid, name, address }
- * - Validate IUC:  GET /validateiuc?smart_card_number=&cablename=       → { invalid, name, address }
+ *   Query: GET /cablesub/<id>/ · Bouquet catalogue: GET /cable/ or v1 biller products
+ * - Validate meter: GET /validatemeter?meternumber=&disconame=<company name>&mtype=<Prepaid|Postpaid>  → { invalid, name, address }
+ * - Validate IUC:  GET /validateiuc?smart_card_number=&cablename=<provider name>       → { invalid, name, address }
  * - Education PIN (POST): /epin/ { exam_name: "WAEC"|"NECO"|"NABTEB", quantity }
  *
  * Amounts on the wire are NAIRA; our internal money unit is KOBO.
@@ -42,9 +44,10 @@ const NETWORK_IDS: Record<string, number> = {
   AIRTEL: 4,
 };
 
+// Fallback IDs only. The live v1 billers catalogue supplies the real IDs.
 const CABLE_IDS: Record<string, number> = {
-  DSTV: 1,
-  GOTV: 2,
+  GOTV: 1,
+  DSTV: 2,
   STARTIMES: 3,
 };
 
@@ -58,6 +61,8 @@ const DISCO_IDS: Record<string, number> = {
   JED: 7,
   KAEDCO: 8,
   EEDC: 9,
+  YEDC: 10,
+  BEDC: 11,
 };
 
 const NETWORK_NAMES: Record<string, string> = {
@@ -75,14 +80,16 @@ const CABLE_NAMES: Record<string, string> = {
 
 const DISCO_NAMES: Record<string, string> = {
   IKEDC: 'Ikeja Electric',
-  EKEDC: 'Eko Electricity',
-  IBEDC: 'Ibadan Electricity',
-  AEDC: 'Abuja Electricity',
-  KEDCO: 'Kano Electricity',
-  PHED: 'Port Harcourt Electricity',
-  JED: 'Jos Electricity',
+  EKEDC: 'Eko Electric',
+  IBEDC: 'Ibadan Electric',
+  AEDC: 'Abuja Electric',
+  KEDCO: 'Kano Electric',
+  PHED: 'Port Harcourt Electric',
+  JED: 'Jos Electric',
   KAEDCO: 'Kaduna Electric',
-  EEDC: 'Enugu Electricity',
+  EEDC: 'Enugu Electric',
+  YEDC: 'Yola Electric',
+  BEDC: 'Benin Electric',
 };
 
 /** Service path used to requery a transaction (prefix stored in providerReference). */
@@ -97,9 +104,17 @@ export interface AlrahuzAdapterOptions {
   apiKey: string;
 }
 
+interface AlrahuzDirectoryEntry {
+  id: number;
+  name: string;
+  slug?: string;
+}
+
 export class AlrahuzAdapter implements BillPaymentProvider {
   private readonly baseUrl: string;
   private readonly apiKey: string;
+  private cableDirectory: Map<string, AlrahuzDirectoryEntry> | null = null;
+  private discoDirectory: Map<string, AlrahuzDirectoryEntry> | null = null;
 
   constructor(options: AlrahuzAdapterOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
@@ -169,7 +184,7 @@ export class AlrahuzAdapter implements BillPaymentProvider {
 
   private static errorMessage(json: AlrahuzEnvelope | null): string | null {
     if (!json) return null;
-    for (const key of ['error', 'Error', 'detail', 'message', 'msg']) {
+    for (const key of ['error', 'Error', 'detail', 'message', 'msg', 'api_response']) {
       const value = json[key];
       if (!value) continue;
       if (typeof value === 'string') return value;
@@ -398,6 +413,129 @@ export class AlrahuzAdapter implements BillPaymentProvider {
     return Math.round(kobo) / 100;
   }
 
+  /** Pull rows out of common list envelopes from the v1 API. */
+  private static extractRows(root: unknown): unknown[] {
+    if (Array.isArray(root)) return root;
+    if (!root || typeof root !== 'object') return [];
+    const obj = root as Record<string, unknown>;
+    for (const key of ['data', 'billers', 'products', 'plans', 'results']) {
+      const value = obj[key];
+      if (Array.isArray(value)) return value;
+    }
+    const data = obj['data'];
+    if (data && typeof data === 'object') {
+      const nested = data as Record<string, unknown>;
+      for (const key of ['billers', 'products', 'plans', 'results', 'data']) {
+        const value = nested[key];
+        if (Array.isArray(value)) return value;
+      }
+    }
+    return [];
+  }
+
+  private static positiveId(value: unknown): number | null {
+    const id = Number(value);
+    return Number.isFinite(id) && id > 0 ? Math.trunc(id) : null;
+  }
+
+  private static cableCodeOf(text: string): string | null {
+    const lower = text.toLowerCase();
+    if (/dstv/.test(lower)) return 'DSTV';
+    if (/gotv|go\s*tv/.test(lower)) return 'GOTV';
+    if (/startime/.test(lower)) return 'STARTIMES';
+    return null;
+  }
+
+  private static discoCodeOf(text: string): string | null {
+    const lower = text.toLowerCase();
+    if (/ikeja/.test(lower)) return 'IKEDC';
+    if (/\bek[oa]\b|eko\s*electric|ekedc/.test(lower)) return 'EKEDC';
+    if (/ibadan|ibedc/.test(lower)) return 'IBEDC';
+    if (/abuja|aedc/.test(lower)) return 'AEDC';
+    if (/kaduna|kaedco/.test(lower)) return 'KAEDCO';
+    if (/\bkano\b|kedco/.test(lower)) return 'KEDCO';
+    if (/port\s*harcourt|phed/.test(lower)) return 'PHED';
+    if (/\bjos\b|\bjed\b/.test(lower)) return 'JED';
+    if (/enugu|eedc/.test(lower)) return 'EEDC';
+    if (/yola|yedc/.test(lower)) return 'YEDC';
+    if (/benin|bedc/.test(lower)) return 'BEDC';
+    return null;
+  }
+
+  private async loadBillers(category: string): Promise<{ ok: boolean; rows: Array<Record<string, unknown>> }> {
+    const res = await this.request(
+      'GET',
+      '/v1/billers/',
+      { query: { category } },
+      this.v1BaseUrl(),
+    );
+    if (!res.ok || !res.json) return { ok: false, rows: [] };
+    const rows = AlrahuzAdapter.extractRows(res.json).filter(
+      (row): row is Record<string, unknown> => !!row && typeof row === 'object' && !Array.isArray(row),
+    );
+    return { ok: true, rows };
+  }
+
+  /**
+   * Cable provider codes → live price-list cable IDs and names. Falls back to
+   * the static table only when the live catalogue cannot be reached.
+   */
+  private async cableDirectoryMap(): Promise<Map<string, AlrahuzDirectoryEntry>> {
+    if (this.cableDirectory) return this.cableDirectory;
+    const fallback = new Map<string, AlrahuzDirectoryEntry>();
+    for (const [code, id] of Object.entries(CABLE_IDS)) {
+      fallback.set(code, { id, name: CABLE_NAMES[code] ?? code });
+    }
+    const { ok, rows } = await this.loadBillers('cable');
+    const live = new Map<string, AlrahuzDirectoryEntry>();
+    for (const row of rows) {
+      const text = [row['name'], row['slug'], row['code']]
+        .filter((v) => v !== undefined && v !== null)
+        .map(String)
+        .join(' ');
+      const code = AlrahuzAdapter.cableCodeOf(text);
+      if (!code) continue;
+      const id = AlrahuzAdapter.positiveId(row['id'] ?? row['cable_id'] ?? row['service_id'] ?? row['biller_id']);
+      if (!id) continue;
+      const name = String(row['name'] ?? CABLE_NAMES[code] ?? code).trim() || (CABLE_NAMES[code] ?? code);
+      const slug = String(row['slug'] ?? row['biller_slug'] ?? '').trim() || undefined;
+      live.set(code, { id, name, slug });
+    }
+    if (ok && live.size > 0) {
+      this.cableDirectory = live;
+      return live;
+    }
+    return fallback;
+  }
+
+  /** Disco codes → live price-list disco IDs and company names. */
+  private async discoDirectoryMap(): Promise<Map<string, AlrahuzDirectoryEntry>> {
+    if (this.discoDirectory) return this.discoDirectory;
+    const fallback = new Map<string, AlrahuzDirectoryEntry>();
+    for (const [code, id] of Object.entries(DISCO_IDS)) {
+      fallback.set(code, { id, name: DISCO_NAMES[code] ?? code });
+    }
+    const { ok, rows } = await this.loadBillers('electricity');
+    const live = new Map<string, AlrahuzDirectoryEntry>();
+    for (const row of rows) {
+      const text = [row['name'], row['slug'], row['code']]
+        .filter((v) => v !== undefined && v !== null)
+        .map(String)
+        .join(' ');
+      const code = AlrahuzAdapter.discoCodeOf(text);
+      if (!code) continue;
+      const id = AlrahuzAdapter.positiveId(row['id'] ?? row['disco_id'] ?? row['service_id'] ?? row['biller_id']);
+      if (!id) continue;
+      const name = String(row['name'] ?? DISCO_NAMES[code] ?? code).trim() || (DISCO_NAMES[code] ?? code);
+      live.set(code, { id, name });
+    }
+    if (ok && live.size > 0) {
+      this.discoDirectory = live;
+      return live;
+    }
+    return fallback;
+  }
+
   // ─── Airtime ───────────────────────────────────────────────────
 
   async getAirtimeNetworks(): Promise<Array<{ code: string; name: string }>> {
@@ -416,16 +554,15 @@ export class AlrahuzAdapter implements BillPaymentProvider {
     const { ok, status, json, networkError } = await this.request('POST', '/topup/', {
       body: {
         network,
-        amount: AlrahuzAdapter.toNaira(request.amount),
+        amount: String(Math.round(AlrahuzAdapter.toNaira(request.amount))),
         mobile_number: this.toLocalPhone(request.phoneNumber),
-        Ported_number: true,
+        Ported_number: false,
         airtime_type: 'VTU',
       },
     });
     if (networkError) return { success: false, unknown: true, message: networkError };
     if (!json) return { success: false, message: `Service returned HTTP ${status} with a non-JSON body` };
-    // Airtime transactions are requeried through the /data/ endpoint (per docs).
-    return this.classify(json, ok ? 200 : status, 'data');
+    return this.classify(json, ok ? 200 : status, 'topup');
   }
 
   // ─── Data ──────────────────────────────────────────────────────
@@ -621,7 +758,7 @@ export class AlrahuzAdapter implements BillPaymentProvider {
         network,
         mobile_number: this.toLocalPhone(request.phoneNumber),
         plan,
-        Ported_number: true,
+        Ported_number: false,
       },
     });
     if (networkError) return { success: false, unknown: true, message: networkError };
@@ -632,10 +769,11 @@ export class AlrahuzAdapter implements BillPaymentProvider {
   // ─── Cable TV ──────────────────────────────────────────────────
 
   async getCableProviders(): Promise<unknown[]> {
-    return Object.entries(CABLE_IDS).map(([code, id]) => ({
+    const directory = await this.cableDirectoryMap();
+    return Array.from(directory.entries()).map(([code, entry]) => ({
       code,
-      name: CABLE_NAMES[code] ?? code,
-      serviceId: id,
+      name: CABLE_NAMES[code] ?? entry.name,
+      serviceId: entry.id,
     }));
   }
 
@@ -645,8 +783,43 @@ export class AlrahuzAdapter implements BillPaymentProvider {
    * the requested provider, untagged entries are kept.
    */
   async getCablePlans(providerCode: string): Promise<unknown[]> {
-    const cableId = CABLE_IDS[providerCode];
-    if (!cableId) return [];
+    const directory = await this.cableDirectoryMap();
+    const provider = directory.get(providerCode);
+    if (!provider) return [];
+    const cableId = provider.id;
+
+    // Primary source: the live biller products list that matches the package
+    // IDs accepted by the classic purchase route.
+    if (provider.slug) {
+      const products = await this.request(
+        'GET',
+        `/v1/billers/${encodeURIComponent(provider.slug)}/products/`,
+        {},
+        this.v1BaseUrl(),
+      );
+      if (products.ok && products.json) {
+        const livePlans = AlrahuzAdapter.extractRows(products.json)
+          .filter((row): row is Record<string, unknown> => !!row && typeof row === 'object' && !Array.isArray(row))
+          .map((row) => {
+            const id = row['id'] ?? row['plan_id'] ?? row['product_id'] ?? row['cableplan'];
+            const name = row['name'] ?? row['plan'] ?? row['package'] ?? row['plan_name'] ?? row['title'] ?? '';
+            const rawPrice = row['effective_amount'] ?? row['effective_total'] ?? row['amount'] ?? row['price'] ?? row['selling_price'];
+            const naira = Number(String(rawPrice ?? '').replace(/[^0-9.]/g, ''));
+            const price = Number.isFinite(naira) && naira > 0 ? Math.round(naira * 100) : 0;
+            const validity = row['validity'] ?? row['duration'] ?? row['month_validate'] ?? '';
+            return {
+              id: String(id ?? ''),
+              providerPlanId: String(id ?? ''),
+              name: String(name),
+              price,
+              sellingPrice: price,
+              validity: String(validity),
+            };
+          })
+          .filter((row) => row.id && row.price > 0);
+        if (livePlans.length > 0) return livePlans;
+      }
+    }
 
     const { json } = await this.request('GET', '/cable/');
     const rows: Array<Record<string, unknown>> = [];
@@ -664,7 +837,7 @@ export class AlrahuzAdapter implements BillPaymentProvider {
       }
     }
 
-    const ownName = (CABLE_NAMES[providerCode] ?? providerCode).toLowerCase();
+    const ownName = (provider.name || CABLE_NAMES[providerCode] || providerCode).toLowerCase();
     return rows
       .filter((row) => {
         const tag = String(row['cablename'] ?? row['cable'] ?? row['provider'] ?? row['network'] ?? '').toLowerCase();
@@ -688,13 +861,14 @@ export class AlrahuzAdapter implements BillPaymentProvider {
   }
 
   async verifyCableCustomer(request: CustomerVerificationRequest): Promise<unknown> {
-    const cableId = CABLE_IDS[request.providerCode];
-    if (!cableId) {
+    const directory = await this.cableDirectoryMap();
+    const provider = directory.get(request.providerCode);
+    if (!provider) {
       return this.verificationEnvelope(false, undefined, undefined, `Cable provider ${request.providerCode} is not supported`);
     }
     // The validation route takes the provider name (DSTV, GOTV, STARTIMES),
     // not the numeric cable ID used by the purchase route.
-    const cablename = (CABLE_NAMES[request.providerCode] ?? request.providerCode).toUpperCase();
+    const cablename = (CABLE_NAMES[request.providerCode] ?? provider.name ?? request.providerCode).toUpperCase();
 
     const { json, networkError } = await this.request('GET', '/validateiuc/', {
       query: { smart_card_number: request.identifier, cablename },
@@ -704,14 +878,15 @@ export class AlrahuzAdapter implements BillPaymentProvider {
   }
 
   async purchaseCable(request: CablePurchaseRequest): Promise<ProviderTransactionResult> {
-    const cablename = CABLE_IDS[request.providerCode];
-    if (!cablename) {
+    const directory = await this.cableDirectoryMap();
+    const provider = directory.get(request.providerCode);
+    if (!provider) {
       return { success: false, message: `Cable provider ${request.providerCode} is not supported` };
     }
 
     const { ok, status, json, networkError } = await this.request('POST', '/cablesub/', {
       body: {
-        cablename,
+        cablename: provider.id,
         cableplan: /^\d+$/.test(request.planId) ? Number(request.planId) : request.planId,
         smart_card_number: request.smartcardNumber,
       },
@@ -724,10 +899,11 @@ export class AlrahuzAdapter implements BillPaymentProvider {
   // ─── Electricity ───────────────────────────────────────────────
 
   async getElectricityProviders(): Promise<unknown[]> {
-    return Object.entries(DISCO_IDS).map(([code, id]) => ({
+    const directory = await this.discoDirectoryMap();
+    return Array.from(directory.entries()).map(([code, entry]) => ({
       code,
-      name: DISCO_NAMES[code] ?? code,
-      serviceId: id,
+      name: DISCO_NAMES[code] ?? entry.name,
+      serviceId: entry.id,
     }));
   }
 
@@ -739,12 +915,13 @@ export class AlrahuzAdapter implements BillPaymentProvider {
   async verifyElectricityMeter(
     request: CustomerVerificationRequest & { meterType?: MeterType },
   ): Promise<unknown> {
-    const discoId = DISCO_IDS[request.providerCode];
-    if (!discoId) {
+    const directory = await this.discoDirectoryMap();
+    const disco = directory.get(request.providerCode);
+    if (!disco) {
       return this.verificationEnvelope(false, undefined, undefined, `Disco ${request.providerCode} is not supported`);
     }
     // The validation route takes the company name and text meter type.
-    const disconame = DISCO_NAMES[request.providerCode] ?? request.providerCode;
+    const disconame = disco.name || DISCO_NAMES[request.providerCode] || request.providerCode;
     const mtype = (request.meterType ?? MeterType.PREPAID) === MeterType.POSTPAID ? 'Postpaid' : 'Prepaid';
 
     const { json, networkError } = await this.request('GET', '/validatemeter/', {
@@ -761,10 +938,12 @@ export class AlrahuzAdapter implements BillPaymentProvider {
   async purchaseElectricity(
     request: ElectricityPurchaseRequest,
   ): Promise<ProviderTransactionResult> {
-    const disco = DISCO_IDS[request.providerCode];
-    if (!disco) {
+    const directory = await this.discoDirectoryMap();
+    const discoEntry = directory.get(request.providerCode);
+    if (!discoEntry) {
       return { success: false, message: `Disco ${request.providerCode} is not supported` };
     }
+    const disco = discoEntry.id;
     if (request.amount / 100 < 1000) {
       return { success: false, message: 'Service requires a minimum electricity purchase of ₦1,000' };
     }
@@ -817,7 +996,7 @@ export class AlrahuzAdapter implements BillPaymentProvider {
     const hint = (match?.[1] ?? 'data') as AlrahuzPath;
     const id = match?.[2] ?? providerReference;
 
-    const paths: AlrahuzPath[] = [hint, 'data', 'billpayment', 'cablesub'];
+    const paths: AlrahuzPath[] = [hint, 'data', 'topup', 'billpayment', 'cablesub'];
     for (const path of Array.from(new Set(paths))) {
       const { ok, status, json, networkError } = await this.request(
         'GET',
